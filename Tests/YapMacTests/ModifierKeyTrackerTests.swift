@@ -226,4 +226,91 @@ struct ModifierKeyTrackerTests {
         #expect(monitor.handleEvent(type: .flagsChanged, keyCode: kVK_Function, flags: []) == false)
         #expect(actions == [.start, .stop, .start, .stop])
     }
+
+    @Test
+    @MainActor
+    func controlEChordTriggersWithRealMacHardwareDeviceFlagsInToggleAndHoldModes() throws {
+        let ctrlE = try #require(HotkeyShortcut.keyCombo(keyCode: kVK_ANSI_E, modifiers: [.control]))
+        let hwLeftCtrl = CGEventFlags(
+            rawValue: CGEventFlags.maskControl.rawValue
+                | UInt64(NX_DEVICELCTLKEYMASK)
+                | CGEventFlags.maskNonCoalesced.rawValue
+        )
+
+        var toggleActions: [HotkeyAction] = []
+        let toggleMonitor = HotkeyMonitor(
+            shortcut: ctrlE,
+            triggerMode: .toggle,
+            flagsProvider: { [] },
+            onAction: { toggleActions.append($0) }
+        )
+
+        #expect(toggleMonitor.handleEvent(type: .flagsChanged, keyCode: kVK_Control, flags: hwLeftCtrl) == false)
+        #expect(toggleMonitor.handleEvent(type: .keyDown, keyCode: kVK_ANSI_E, flags: hwLeftCtrl, isRepeat: false) == true)
+        #expect(toggleMonitor.handleEvent(type: .keyUp, keyCode: kVK_ANSI_E, flags: hwLeftCtrl) == true)
+        #expect(toggleMonitor.handleEvent(type: .flagsChanged, keyCode: kVK_Control, flags: .maskNonCoalesced) == false)
+        #expect(toggleActions == [.start])
+
+        #expect(toggleMonitor.handleEvent(type: .flagsChanged, keyCode: kVK_Control, flags: hwLeftCtrl) == false)
+        #expect(toggleMonitor.handleEvent(type: .keyDown, keyCode: kVK_ANSI_E, flags: hwLeftCtrl, isRepeat: false) == true)
+        #expect(toggleMonitor.handleEvent(type: .keyUp, keyCode: kVK_ANSI_E, flags: hwLeftCtrl) == true)
+        #expect(toggleActions == [.start, .stop])
+
+        var holdActions: [HotkeyAction] = []
+        let holdMonitor = HotkeyMonitor(
+            shortcut: ctrlE,
+            triggerMode: .hold,
+            flagsProvider: { [] },
+            onAction: { holdActions.append($0) }
+        )
+
+        #expect(holdMonitor.handleEvent(type: .flagsChanged, keyCode: kVK_Control, flags: hwLeftCtrl) == false)
+        #expect(holdMonitor.handleEvent(type: .keyDown, keyCode: kVK_ANSI_E, flags: hwLeftCtrl, isRepeat: false) == true)
+        #expect(holdMonitor.handleEvent(type: .keyDown, keyCode: kVK_ANSI_E, flags: hwLeftCtrl, isRepeat: true) == true)
+        #expect(holdMonitor.handleEvent(type: .keyUp, keyCode: kVK_ANSI_E, flags: hwLeftCtrl) == true)
+        #expect(holdMonitor.handleEvent(type: .flagsChanged, keyCode: kVK_Control, flags: .maskNonCoalesced) == false)
+        #expect(holdActions == [.start, .stop])
+
+        // Releasing Control before E also stops cleanly in hold mode
+        #expect(holdMonitor.handleEvent(type: .flagsChanged, keyCode: kVK_Control, flags: hwLeftCtrl) == false)
+        #expect(holdMonitor.handleEvent(type: .keyDown, keyCode: kVK_ANSI_E, flags: hwLeftCtrl, isRepeat: false) == true)
+        #expect(holdMonitor.handleEvent(type: .flagsChanged, keyCode: kVK_Control, flags: .maskNonCoalesced) == false)
+        #expect(holdMonitor.handleEvent(type: .keyUp, keyCode: kVK_ANSI_E, flags: .maskNonCoalesced) == true)
+        #expect(holdActions == [.start, .stop, .start, .stop])
+    }
+
+    @Test
+    func eventTapLifecycleAllowsImmediateRestartBeforePreviousRunLoopExits() throws {
+        var lifecycle = EventTapLifecycleState()
+
+        let firstStart = lifecycle.beginStart()
+        let firstGen = try #require(firstStart)
+        #expect(lifecycle.commitStart(generation: firstGen, mode: .listenOnlyTap) == true)
+        #expect(lifecycle.activeMode == .listenOnlyTap)
+
+        // Stop and immediately restart before the old thread finishes unwinding CFRunLoopRun
+        lifecycle.stop()
+        #expect(lifecycle.activeMode == .inactive)
+
+        let secondStart = lifecycle.beginStart()
+        let secondGen = try #require(secondStart)
+        #expect(lifecycle.commitStart(generation: secondGen, mode: .activeTap) == true)
+        #expect(lifecycle.activeMode == .activeTap)
+
+        // Delayed cleanup / callback from the old generation must NOT clobber the active tap
+        lifecycle.markStoppedFromCallback(generation: firstGen)
+        #expect(lifecycle.activeMode == .activeTap)
+        #expect(lifecycle.finishRunLoop(generation: firstGen) == false)
+        #expect(lifecycle.activeMode == .activeTap)
+        #expect(lifecycle.isCurrent(generation: firstGen) == false)
+        #expect(lifecycle.isCurrent(generation: secondGen) == true)
+
+        // Stopping during an in-flight start cancels the stale start cleanly
+        lifecycle.stop()
+        let thirdStart = lifecycle.beginStart()
+        let thirdGen = try #require(thirdStart)
+        lifecycle.stop()
+        #expect(lifecycle.commitStart(generation: thirdGen, mode: .activeTap) == false)
+        #expect(lifecycle.activeMode == .inactive)
+    }
 }

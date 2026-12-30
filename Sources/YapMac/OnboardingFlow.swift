@@ -34,6 +34,19 @@ public enum OnboardingFlow {
             : .access
     }
 
+    public static func shouldStartHotkeyMonitor(
+        permissions: PermissionStatus
+    ) -> Bool {
+        permissions.accessibilityGranted
+    }
+
+    public static func shouldUpgradeTapToActive(
+        currentMode: HotkeyMonitorMode,
+        accessibilityGranted: Bool
+    ) -> Bool {
+        accessibilityGranted && currentMode == .listenOnlyTap
+    }
+
     public static func shouldCompleteOnWindowClose(
         step: OnboardingStep,
         accessReady: Bool

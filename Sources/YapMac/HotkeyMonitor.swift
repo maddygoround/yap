@@ -366,9 +366,47 @@ private final class HotkeyTapCore: @unchecked Sendable {
     }
 }
 
+struct EventTapLifecycleState: Sendable {
+    private(set) var generation: UInt64 = 0
+    private(set) var activeMode: HotkeyMonitorMode = .inactive
+
+    mutating func beginStart() -> UInt64? {
+        guard !activeMode.isActive else { return nil }
+        generation &+= 1
+        return generation
+    }
+
+    mutating func commitStart(generation expectedGeneration: UInt64, mode: HotkeyMonitorMode) -> Bool {
+        guard generation == expectedGeneration else { return false }
+        activeMode = mode
+        return true
+    }
+
+    mutating func stop() {
+        generation &+= 1
+        activeMode = .inactive
+    }
+
+    mutating func markStoppedFromCallback(generation expectedGeneration: UInt64) {
+        guard generation == expectedGeneration else { return }
+        activeMode = .inactive
+    }
+
+    mutating func finishRunLoop(generation expectedGeneration: UInt64) -> Bool {
+        guard generation == expectedGeneration else { return false }
+        activeMode = .inactive
+        return true
+    }
+
+    func isCurrent(generation expectedGeneration: UInt64) -> Bool {
+        generation == expectedGeneration
+    }
+}
+
 private final class TapCallbackContext: @unchecked Sendable {
     let core: HotkeyTapCore
     let runner: EventTapRunner
+    let generation: UInt64
     let dispatchAction: @Sendable (HotkeyAction) -> Void
     let notifyTimeoutBreaker: @Sendable (String) -> Void
     private let lock = NSLock()
@@ -378,11 +416,13 @@ private final class TapCallbackContext: @unchecked Sendable {
     init(
         core: HotkeyTapCore,
         runner: EventTapRunner,
+        generation: UInt64,
         dispatchAction: @escaping @Sendable (HotkeyAction) -> Void,
         notifyTimeoutBreaker: @escaping @Sendable (String) -> Void
     ) {
         self.core = core
         self.runner = runner
+        self.generation = generation
         self.dispatchAction = dispatchAction
         self.notifyTimeoutBreaker = notifyTimeoutBreaker
     }
@@ -406,7 +446,7 @@ private final class TapCallbackContext: @unchecked Sendable {
         if let port {
             CGEvent.tapEnable(tap: port, enable: false)
         }
-        runner.markStoppedFromCallback()
+        runner.markStoppedFromCallback(generation: generation)
         if let runLoop {
             CFRunLoopStop(runLoop)
         }
@@ -415,18 +455,21 @@ private final class TapCallbackContext: @unchecked Sendable {
 
 private final class EventTapRunner: @unchecked Sendable {
     private let lock = NSLock()
-    private var activeMode: HotkeyMonitorMode = .inactive
+    private var lifecycle = EventTapLifecycleState()
     private var runLoop: CFRunLoop?
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
-    private var stopping = false
 
     var mode: HotkeyMonitorMode {
-        lock.withLock { activeMode }
+        lock.withLock { lifecycle.activeMode }
     }
 
     var isInstalled: Bool {
-        lock.withLock { activeMode.isActive }
+        lock.withLock { lifecycle.activeMode.isActive }
+    }
+
+    func isCurrentGeneration(_ generation: UInt64) -> Bool {
+        lock.withLock { lifecycle.isCurrent(generation: generation) }
     }
 
     func start(
@@ -434,9 +477,11 @@ private final class EventTapRunner: @unchecked Sendable {
         dispatchAction: @escaping @Sendable (HotkeyAction) -> Void,
         notifyTimeoutBreaker: @escaping @Sendable (String) -> Void
     ) -> HotkeyMonitorMode {
-        let currentMode = lock.withLock { activeMode }
-        if currentMode.isActive {
-            return currentMode
+        let myGeneration: UInt64? = lock.withLock {
+            lifecycle.beginStart()
+        }
+        guard let myGeneration else {
+            return mode
         }
 
         final class StartResultBox: @unchecked Sendable {
@@ -453,6 +498,7 @@ private final class EventTapRunner: @unchecked Sendable {
             let context = TapCallbackContext(
                 core: core,
                 runner: self,
+                generation: myGeneration,
                 dispatchAction: dispatchAction,
                 notifyTimeoutBreaker: notifyTimeoutBreaker
             )
@@ -503,11 +549,12 @@ private final class EventTapRunner: @unchecked Sendable {
             }
 
             let shouldRun = self.lock.withLock { () -> Bool in
-                guard !self.stopping else { return false }
+                guard self.lifecycle.commitStart(generation: myGeneration, mode: mode) else {
+                    return false
+                }
                 self.eventTap = tap
                 self.runLoopSource = source
                 self.runLoop = currentRunLoop
-                self.activeMode = mode
                 return true
             }
 
@@ -531,13 +578,11 @@ private final class EventTapRunner: @unchecked Sendable {
             CFMachPortInvalidate(tap)
 
             self.lock.withLock {
-                if self.eventTap === tap {
+                if self.lifecycle.finishRunLoop(generation: myGeneration) {
                     self.eventTap = nil
                     self.runLoopSource = nil
                     self.runLoop = nil
-                    self.activeMode = .inactive
                 }
-                self.stopping = false
             }
         }
 
@@ -549,17 +594,19 @@ private final class EventTapRunner: @unchecked Sendable {
         return startedMode.get()
     }
 
-    func markStoppedFromCallback() {
+    func markStoppedFromCallback(generation: UInt64) {
         lock.withLock {
-            activeMode = .inactive
+            lifecycle.markStoppedFromCallback(generation: generation)
         }
     }
 
     func stop() {
         let resources: (CFMachPort?, CFRunLoop?) = lock.withLock {
-            stopping = true
+            lifecycle.stop()
             let current = (eventTap, runLoop)
-            activeMode = .inactive
+            eventTap = nil
+            runLoopSource = nil
+            runLoop = nil
             return current
         }
 
@@ -568,8 +615,6 @@ private final class EventTapRunner: @unchecked Sendable {
         }
         if let runLoop = resources.1 {
             CFRunLoopStop(runLoop)
-        } else {
-            lock.withLock { stopping = false }
         }
     }
 
@@ -579,6 +624,9 @@ private final class EventTapRunner: @unchecked Sendable {
         }
 
         let context = Unmanaged<TapCallbackContext>.fromOpaque(userInfo).takeUnretainedValue()
+        guard context.runner.isCurrentGeneration(context.generation) else {
+            return Unmanaged.passUnretained(event)
+        }
         let keyCode: Int
         let flags: CGEventFlags
         if type == .flagsChanged || type == .keyDown || type == .keyUp {

@@ -53,4 +53,47 @@ struct OnboardingFlowTests {
         #expect(OnboardingFlow.shouldCompleteOnWindowClose(step: .ready, accessReady: true) == true)
         #expect(OnboardingFlow.shouldCompleteOnWindowClose(step: .ready, accessReady: false) == true)
     }
+
+    @Test
+    func shouldStartHotkeyMonitorRequiresAccessibilityAndNeverPrestartsListenOnlyTap() {
+        let staleInputMonitoringOnly = PermissionStatus(
+            microphoneGranted: true,
+            accessibilityGranted: false,
+            inputMonitoringGranted: true
+        )
+        let accessibilityGranted = PermissionStatus(
+            microphoneGranted: false,
+            accessibilityGranted: true,
+            inputMonitoringGranted: false
+        )
+        let allGranted = PermissionStatus(
+            microphoneGranted: true,
+            accessibilityGranted: true,
+            inputMonitoringGranted: true
+        )
+
+        #expect(OnboardingFlow.shouldStartHotkeyMonitor(permissions: staleInputMonitoringOnly) == false)
+        #expect(OnboardingFlow.shouldStartHotkeyMonitor(permissions: accessibilityGranted) == true)
+        #expect(OnboardingFlow.shouldStartHotkeyMonitor(permissions: allGranted) == true)
+    }
+
+    @Test
+    func listenOnlyTapMustUpgradeToActiveTapWhenAccessibilityBecomesGranted() {
+        #expect(OnboardingFlow.shouldUpgradeTapToActive(
+            currentMode: .listenOnlyTap,
+            accessibilityGranted: true
+        ) == true)
+        #expect(OnboardingFlow.shouldUpgradeTapToActive(
+            currentMode: .listenOnlyTap,
+            accessibilityGranted: false
+        ) == false)
+        #expect(OnboardingFlow.shouldUpgradeTapToActive(
+            currentMode: .activeTap,
+            accessibilityGranted: true
+        ) == false)
+        #expect(OnboardingFlow.shouldUpgradeTapToActive(
+            currentMode: .inactive,
+            accessibilityGranted: true
+        ) == false)
+    }
 }
