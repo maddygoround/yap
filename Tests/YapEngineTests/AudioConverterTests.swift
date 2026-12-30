@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import YapEngine
+@testable import YapEngine
 
 @Suite
 struct AudioConverterTests {
@@ -46,13 +46,88 @@ struct AudioConverterTests {
 
     @Test
     func decode44100StereoWAVResamplesTo16kMono() throws {
-        let wav = makeStereoPCM16WAV(sampleRate: 44_100, durationSec: 0.5, frequencyHz: 440.0)
+        let wav = makeStereoPCM16WAV(
+            sampleRate: 44_100,
+            durationSec: 0.5,
+            leftFrequencyHz: nil,
+            rightFrequencyHz: 440.0
+        )
         let samples = try AudioConverter.decodeWAVTo16kMonoFloat(wav)
 
         #expect(abs(samples.count - 8_000) <= 64)
         #expect(samples.allSatisfy { $0.isFinite && $0 >= -1.0 && $0 <= 1.0 })
         let peak = samples.map(abs).max() ?? 0
         #expect(peak > 0.1)
+    }
+
+    @Test
+    func decodeInflatedAndZeroRateWAVHeadersDoNotTrap() {
+        var inflated = makeStereoPCM16WAV(
+            sampleRate: 44_100,
+            durationSec: 0.01,
+            leftFrequencyHz: 440.0,
+            rightFrequencyHz: 440.0
+        )
+        let hugeSizeLE = UInt32(0x7FFF_0000).littleEndian
+        withUnsafeBytes(of: hugeSizeLE) { bytes in
+            inflated.replaceSubrange(4..<8, with: bytes)
+            inflated.replaceSubrange(40..<44, with: bytes)
+        }
+
+        do {
+            let samples = try AudioConverter.decodeWAVTo16kMonoFloat(inflated)
+            #expect(samples.allSatisfy { $0.isFinite && $0 >= -1.0 && $0 <= 1.0 })
+        } catch let error as YapEngineError {
+            guard case .invalidAudioFormat = error else {
+                Issue.record("Unexpected YapEngineError for inflated WAV header: \(error)")
+                return
+            }
+        } catch {
+            Issue.record("Unexpected error type for inflated WAV header: \(error)")
+        }
+
+        var zeroRate = makeStereoPCM16WAV(
+            sampleRate: 16_000,
+            durationSec: 0.01,
+            leftFrequencyHz: 440.0,
+            rightFrequencyHz: 440.0
+        )
+        let zeroLE = UInt32(0).littleEndian
+        withUnsafeBytes(of: zeroLE) { bytes in
+            zeroRate.replaceSubrange(24..<28, with: bytes)
+        }
+        do {
+            _ = try AudioConverter.decodeWAVTo16kMonoFloat(zeroRate)
+            Issue.record("Expected invalidAudioFormat for zero-sample-rate WAV")
+        } catch let error as YapEngineError {
+            guard case .invalidAudioFormat = error else {
+                Issue.record("Unexpected YapEngineError for zero-rate WAV: \(error)")
+                return
+            }
+        } catch {
+            Issue.record("Unexpected error type for zero-rate WAV: \(error)")
+        }
+
+        #expect(AudioConverter.boundedReserveFrameCount(
+            inputFrames: Int64.max,
+            inputSampleRate: Double.leastNonzeroMagnitude,
+            sourceByteCount: 256
+        ) == 0)
+        #expect(AudioConverter.boundedReserveFrameCount(
+            inputFrames: Int64.max,
+            inputSampleRate: 1.0,
+            sourceByteCount: 10_000_000
+        ) == 960_000)
+        #expect(AudioConverter.boundedReserveFrameCount(
+            inputFrames: 22_050,
+            inputSampleRate: Double.infinity,
+            sourceByteCount: 100_000
+        ) == 0)
+        #expect(AudioConverter.boundedReserveFrameCount(
+            inputFrames: 100,
+            inputSampleRate: 1.0,
+            sourceByteCount: 444
+        ) == 444)
     }
 
     @Test
@@ -75,7 +150,12 @@ struct AudioConverterTests {
         }
     }
 
-    private func makeStereoPCM16WAV(sampleRate: UInt32, durationSec: Double, frequencyHz: Double) -> Data {
+    private func makeStereoPCM16WAV(
+        sampleRate: UInt32,
+        durationSec: Double,
+        leftFrequencyHz: Double?,
+        rightFrequencyHz: Double?
+    ) -> Data {
         let channels: UInt16 = 2
         let bitsPerSample: UInt16 = 16
         let bytesPerSample = bitsPerSample / 8
@@ -100,10 +180,16 @@ struct AudioConverterTests {
         appendLE(dataSize, to: &data)
 
         for frame in 0..<frameCount {
-            let phase = 2.0 * Double.pi * frequencyHz * Double(frame) / Double(sampleRate)
-            let sample = Int16((sin(phase) * 0.5 * 32_767.0).rounded())
-            appendLE(sample, to: &data)
-            appendLE(sample, to: &data)
+            let leftSample: Int16 = leftFrequencyHz.map { freq in
+                let phase = 2.0 * Double.pi * freq * Double(frame) / Double(sampleRate)
+                return Int16((sin(phase) * 0.5 * 32_767.0).rounded())
+            } ?? 0
+            let rightSample: Int16 = rightFrequencyHz.map { freq in
+                let phase = 2.0 * Double.pi * freq * Double(frame) / Double(sampleRate)
+                return Int16((sin(phase) * 0.5 * 32_767.0).rounded())
+            } ?? 0
+            appendLE(leftSample, to: &data)
+            appendLE(rightSample, to: &data)
         }
         return data
     }

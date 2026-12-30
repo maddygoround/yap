@@ -4,6 +4,7 @@ import Foundation
 public enum AudioConverter {
     public static let targetSampleRate: Double = 16_000
     private static let readChunkFrames: AVAudioFrameCount = 16_384
+    private static let maxReserveFrames = 16_000 * 60
 
     public static func decodeRawPCM(_ data: Data, format: AudioSampleFormat) throws -> [Float] {
         switch format {
@@ -74,7 +75,11 @@ public enum AudioConverter {
         }
 
         let inputFormat = audioFile.processingFormat
-        guard audioFile.length > 0, inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+        guard audioFile.length > 0,
+              inputFormat.sampleRate.isFinite,
+              inputFormat.sampleRate > 0,
+              inputFormat.channelCount > 0
+        else {
             throw YapEngineError.invalidAudioFormat("WAV contains no valid audio frames")
         }
 
@@ -90,6 +95,7 @@ public enum AudioConverter {
         guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
             throw YapEngineError.invalidAudioFormat("Unsupported WAV format conversion from \(inputFormat)")
         }
+        converter.downmix = true
 
         guard
             let readBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: readChunkFrames),
@@ -98,9 +104,13 @@ public enum AudioConverter {
             throw YapEngineError.invalidAudioFormat("Failed allocating audio conversion buffers")
         }
 
-        let estimatedOutputFrames = Int((Double(audioFile.length) * (targetSampleRate / inputFormat.sampleRate)).rounded(.up)) + 64
+        let estimatedOutputFrames = boundedReserveFrameCount(
+            inputFrames: audioFile.length,
+            inputSampleRate: inputFormat.sampleRate,
+            sourceByteCount: data.count
+        )
         var samples = [Float]()
-        samples.reserveCapacity(max(estimatedOutputFrames, 0))
+        samples.reserveCapacity(estimatedOutputFrames)
 
         var inputExhausted = false
         var readError: Error?
@@ -182,6 +192,18 @@ public enum AudioConverter {
                 throw YapEngineError.invalidAudioFormat("WAV conversion returned unexpected status \(status.rawValue)")
             }
         }
+    }
+
+    static func boundedReserveFrameCount(
+        inputFrames: AVAudioFramePosition,
+        inputSampleRate: Double,
+        sourceByteCount: Int
+    ) -> Int {
+        guard inputFrames > 0, inputSampleRate.isFinite, inputSampleRate > 0 else { return 0 }
+        let ceiling = min(max(sourceByteCount, 0), maxReserveFrames)
+        let estimate = (Double(inputFrames) * (targetSampleRate / inputSampleRate)).rounded(.up) + 64
+        guard estimate.isFinite, estimate > 0 else { return 0 }
+        return Int(min(estimate, Double(ceiling)))
     }
 
     private static func hasRIFFWAVEHeader(_ data: Data) -> Bool {
