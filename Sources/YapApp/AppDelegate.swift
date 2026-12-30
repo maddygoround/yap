@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     private var activeSessionLanguage: String = AppSettings.defaultLanguage
     private var wasDictationActive = false
+    private var dictationActivityToken: NSObjectProtocol?
 
     var hasLoadedModels: Bool {
         models != nil
@@ -103,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         dictationController?.cancel()
         hotkeyMonitor?.stop()
         overlayPanel.orderOut(nil)
+        endDictationActivity()
     }
 
     func toggleDictation() {
@@ -393,11 +395,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         let isActive = newState.isActiveSession
         wasDictationActive = isActive
 
+        if !wasActive && isActive {
+            beginDictationActivity()
+        } else if wasActive && !isActive {
+            endDictationActivity()
+        }
+
         if !wasActive, case .listening = newState {
             activeSessionLanguage = languageBox.get()
         }
 
-        dictationState = newState
+        let staysListening: Bool
+        if case .listening = dictationState, case .listening = newState {
+            staysListening = true
+        } else {
+            staysListening = false
+        }
+        if !staysListening {
+            dictationState = newState
+        }
+
         overlayPanel.update(
             state: newState,
             language: isActive ? activeSessionLanguage : settings.language
@@ -406,6 +423,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         if wasActive && !isActive {
             hotkeyMonitor?.notifySessionEndedExternally()
         }
+    }
+
+    private func beginDictationActivity() {
+        guard dictationActivityToken == nil else { return }
+        dictationActivityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Active voice dictation and live audio overlay"
+        )
+    }
+
+    private func endDictationActivity() {
+        guard let token = dictationActivityToken else { return }
+        ProcessInfo.processInfo.endActivity(token)
+        dictationActivityToken = nil
     }
 
     private func observeSettings() {
