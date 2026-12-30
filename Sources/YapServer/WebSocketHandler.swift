@@ -201,14 +201,25 @@ private final class SessionWorker: @unchecked Sendable {
     private let models: YapModels
     private let config: StreamConfig
     private let cancellation: SessionCancellation
+    private let lease: SessionLease
     private var session: YapSession?
     private var builder = TranscriptBuilder()
     private var initFailed = false
 
-    init(models: YapModels, config: StreamConfig, cancellation: SessionCancellation) {
+    init(models: YapModels, config: StreamConfig, cancellation: SessionCancellation, lease: SessionLease) {
         self.models = models
         self.config = config
         self.cancellation = cancellation
+        self.lease = lease
+    }
+
+    deinit {
+        reset()
+    }
+
+    func reset() {
+        session = nil
+        lease.release()
     }
 
     func initializeIfNeeded() -> String? {
@@ -322,7 +333,6 @@ final class WebSocketHandler: ChannelInboundHandler, RemovableChannelHandler {
     static let maxFrameBytes = 4 * 1024 * 1024
     static let maxFragmentCount = 4096
 
-    private let lease: SessionLease
     private let cancellation = SessionCancellation()
     private let sessionQueue = DispatchQueue(label: "yap.server.ws-session", qos: .userInitiated)
     private var worker: SessionWorker?
@@ -331,13 +341,11 @@ final class WebSocketHandler: ChannelInboundHandler, RemovableChannelHandler {
     private var hasSentClose = false
 
     init(models: YapModels, config: StreamConfig, lease: SessionLease) {
-        self.lease = lease
-        self.worker = SessionWorker(models: models, config: config, cancellation: cancellation)
+        self.worker = SessionWorker(models: models, config: config, cancellation: cancellation, lease: lease)
     }
 
     deinit {
         cancellation.cancel()
-        lease.release()
     }
 
     static func shouldUpgrade(
@@ -699,8 +707,11 @@ final class WebSocketHandler: ChannelInboundHandler, RemovableChannelHandler {
 
     private func tearDown() {
         cancellation.cancel()
-        worker = nil
-        lease.release()
+        guard let worker else { return }
+        self.worker = nil
+        sessionQueue.async {
+            worker.reset()
+        }
     }
 
     fileprivate static func encodeJSON<T: Encodable>(_ value: T) -> Data {

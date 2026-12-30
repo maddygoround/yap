@@ -214,6 +214,13 @@ private func sendRawWebSocketUpgrade(
         buffer.writeBytes(rawRequest)
         try await channel.writeAndFlush(buffer).get()
 
+        let headerData = try await collector.waitForHeaderEnd(on: channel.eventLoop).get()
+        let parsedHeader = try parseRawUpgradeResponse(headerData)
+        if parsedHeader.statusCode == 101 {
+            try? await channel.close().get()
+            try? await group.shutdownGracefully()
+            return parsedHeader
+        }
         let responseData = try await collector.waitForInactive(on: channel.eventLoop).get()
         try? await channel.close().get()
         try? await group.shutdownGracefully()
@@ -671,6 +678,76 @@ struct WebSocketStreamTests {
         session3.invalidateAndCancel()
 
         #expect(await waitUntil { server.sessionLimiter.activeCount == 0 })
+        await server.stop()
+    }
+
+    @Test
+    func testDisconnectMidPushHoldsSlotUntilInferenceCompletes() async throws {
+        let models = try await WebSocketTestFixtures.shared.models()
+        let pcm = try await WebSocketTestFixtures.shared.speechPCM()
+        let singleChunk = encodePCMFloat32LE(pcm)
+        let repeatCount = 4
+        var largeSpeech = Data(capacity: singleChunk.count * repeatCount)
+        for _ in 0..<repeatCount {
+            largeSpeech.append(singleChunk)
+        }
+
+        let server = YapServer(models: models, port: 0, maxConcurrentSessions: 1)
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let url = URL(string: "ws://127.0.0.1:\(port)/v1/stream?lang=en&format=pcm_f32le")!
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        let inactivePromise = group.next().makePromise(of: Data.self)
+        let collector = RawByteCollector(inactivePromise: inactivePromise)
+        let channel = try await ClientBootstrap(group: group)
+            .channelInitializer { ch in ch.pipeline.addHandler(collector) }
+            .connect(host: "127.0.0.1", port: port)
+            .get()
+        defer { Task { try? await group.shutdownGracefully() } }
+
+        let upgradeReq = Data([
+            "GET /v1/stream?lang=en&format=pcm_f32le HTTP/1.1",
+            "Host: 127.0.0.1:\(port)",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version: 13",
+        ].joined(separator: "\r\n").utf8) + Data("\r\n\r\n".utf8)
+        var reqBuf = channel.allocator.buffer(capacity: upgradeReq.count)
+        reqBuf.writeBytes(upgradeReq)
+        try await channel.writeAndFlush(reqBuf).get()
+
+        let headerBytes = try await collector.waitForHeaderEnd(on: channel.eventLoop).get()
+        let upgrade = try parseRawUpgradeResponse(headerBytes)
+        #expect(upgrade.statusCode == 101)
+        #expect(server.sessionLimiter.activeCount == 1)
+
+        let audioFrame = encodeMaskedClientFrame(fin: true, opcode: 0x02, payload: largeSpeech)
+        var frameBuf = channel.allocator.buffer(capacity: audioFrame.count)
+        frameBuf.writeBytes(audioFrame)
+        try await channel.writeAndFlush(frameBuf).get()
+
+        try await Task.sleep(for: .milliseconds(150))
+        try await channel.close().get()
+
+        try await Task.sleep(for: .milliseconds(50))
+        let probe = try await sendRawWebSocketUpgrade(
+            port: port,
+            pathAndQuery: "/v1/stream?lang=en&format=pcm_f32le"
+        )
+        #expect(probe.statusCode == 429)
+        #expect(server.sessionLimiter.activeCount == 1)
+
+        #expect(await waitUntil(timeoutSeconds: 10.0) { server.sessionLimiter.activeCount == 0 })
+
+        let (session2, task2) = try await openConnectedWebSocket(url: url)
+        defer { session2.invalidateAndCancel() }
+        #expect(server.sessionLimiter.activeCount == 1)
+        task2.cancel(with: .normalClosure, reason: nil)
+        session2.invalidateAndCancel()
+        #expect(await waitUntil { server.sessionLimiter.activeCount == 0 })
+
         await server.stop()
     }
 }
