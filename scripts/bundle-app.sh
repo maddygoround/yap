@@ -59,8 +59,15 @@ else
 fi
 
 echo "Signing $APP_BUNDLE with identity '$IDENTITY'..."
-codesign --force --options runtime \
-  --entitlements "$ROOT_DIR/Resources/Yap.entitlements" \
+CODESIGN_ARGS=(
+  --force
+  --options runtime
+  --entitlements "$ROOT_DIR/Resources/Yap.entitlements"
+)
+if [[ "$IDENTITY" == "Developer ID Application:"* ]]; then
+  CODESIGN_ARGS+=(--timestamp)
+fi
+codesign "${CODESIGN_ARGS[@]}" \
   -s "$IDENTITY" \
   "$APP_BUNDLE"
 
