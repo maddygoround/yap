@@ -2,9 +2,19 @@ import AppKit
 import Combine
 import SwiftUI
 
+private final class NonActivatingVisualEffectView: NSVisualEffectView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
 private struct VisualEffectBackground: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
+        let view = NonActivatingVisualEffectView()
         view.material = .hudWindow
         view.blendingMode = .behindWindow
         view.state = .active
@@ -89,6 +99,7 @@ private struct DetachedDiscButton: View {
                         Color(white: hovering ? 0.16 : 0.08).opacity(0.80)
                     }
                     .clipShape(Circle())
+                    .allowsHitTesting(false)
                 }
                 .overlay {
                     Circle()

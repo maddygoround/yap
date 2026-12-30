@@ -110,4 +110,32 @@ struct OverlayPanelConfigTests {
         #expect(speech < OverlayPanel.waveformMaxBarHeight)
         #expect(loud == OverlayPanel.waveformMaxBarHeight)
     }
+
+    @Test @MainActor
+    func overlayVisualEffectSubviewsAcceptFirstMouseWithoutFocusTheft() {
+        _ = NSApplication.shared
+        let panel = OverlayPanel.makePanel()
+        defer { panel.orderOut(nil) }
+
+        panel.onStop = {}
+        panel.onCancel = {}
+        panel.update(state: .listening(committedText: "", partialText: "", audioLevel: 0.2), language: "en")
+        panel.contentView?.layoutSubtreeIfNeeded()
+
+        func collectViews(in root: NSView) -> [NSView] {
+            [root] + root.subviews.flatMap { collectViews(in: $0) }
+        }
+
+        guard let contentView = panel.contentView else {
+            Issue.record("Expected contentView on OverlayPanel")
+            return
+        }
+        #expect(contentView.acceptsFirstMouse(for: nil) == true)
+
+        let visualEffects = collectViews(in: contentView).compactMap { $0 as? NSVisualEffectView }
+        #expect(!visualEffects.isEmpty)
+        for view in visualEffects {
+            #expect(view.acceptsFirstMouse(for: nil) == true)
+        }
+    }
 }

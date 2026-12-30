@@ -80,12 +80,15 @@ func renderIconPNG(pixelSize: Int) throws -> Data {
     let dotGap = fontSize * 0.055
     let totalWidth = textSize.width + dotGap + dotDiameter
 
+    let baselineOffset = abs(font.descender)
+    let opticalGlyphHeight = font.xHeight + baselineOffset * 0.55
     let textOriginX = tileRect.midX - totalWidth / 2
-    let textOriginY = tileRect.midY - textSize.height / 2 + fontSize * 0.015
+    let textOriginY = tileRect.midY - (baselineOffset + opticalGlyphHeight / 2) + baselineOffset * 0.45
     text.draw(at: NSPoint(x: textOriginX, y: textOriginY))
 
+    let baselineY = textOriginY + baselineOffset
     let cutHeight = max(1.0, fontSize * 0.048)
-    let cutY = tileRect.midY - fontSize * 0.005
+    let cutY = baselineY + font.xHeight * 0.64
     let cutRect = CGRect(
         x: textOriginX - tileRect.width * 0.04,
         y: cutY - cutHeight / 2,
@@ -96,7 +99,7 @@ func renderIconPNG(pixelSize: Int) throws -> Data {
     cg.fill(cutRect)
 
     let dotX = textOriginX + textSize.width + dotGap
-    let dotY = textOriginY + fontSize * 0.305
+    let dotY = baselineY - fontSize * 0.015
     let dotRect = CGRect(x: dotX, y: dotY, width: dotDiameter, height: dotDiameter)
     cg.setFillColor(CGColor(colorSpace: colorSpace, components: [0.96, 0.96, 0.98, 1.0])!)
     cg.fillEllipse(in: dotRect)

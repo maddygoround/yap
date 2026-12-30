@@ -16,6 +16,7 @@ struct YapLogoView: View {
                     .foregroundStyle(.primary)
 
                 Rectangle()
+                    .fill(Color.black)
                     .frame(height: max(1.15, fontSize * 0.048))
                     .offset(y: -fontSize * 0.02)
                     .blendMode(.destinationOut)
