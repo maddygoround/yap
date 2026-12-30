@@ -64,5 +64,13 @@ let package = Package(
                 .product(name: "NIOHTTP1", package: "swift-nio"),
             ]
         ),
+        .target(
+            name: "YapMac",
+            dependencies: ["YapEngine"]
+        ),
+        .testTarget(
+            name: "YapMacTests",
+            dependencies: ["YapMac"]
+        ),
     ]
 )
