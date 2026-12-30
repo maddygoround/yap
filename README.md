@@ -39,8 +39,9 @@ Download the latest macOS release at [mrthd.me/yap](https://mrthd.me/yap).
 
 ## Acknowledgments
 
-- [tinyasr](https://github.com/dkaraush/tinyasr) for fast, tiny on-device speech recognition
-- [Silero VAD](https://github.com/snakers4/silero-vad) for lightweight voice activity detection
+Yap wouldn't exist without [tinyasr](https://github.com/dkaraush/tinyasr) by [@dkaraush](https://github.com/dkaraush). Their lightweight quantized speech model is what lets Yap bundle an entire offline English dictation engine inside a 36 MB app and run fast on your Mac.
+
+Thanks as well to [Silero VAD](https://github.com/snakers4/silero-vad) for lightweight voice activity detection.
 
 ## License
 
