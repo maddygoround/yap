@@ -162,6 +162,35 @@ struct OverlayPanelConfigTests {
         let ribbonViews = allViews.compactMap { $0 as? HarmonicSilkRibbonNSView }
         #expect(ribbonViews.count == 1)
         #expect(ribbonViews[0].acceptsFirstMouse(for: nil) == true)
+        #expect(ribbonViews[0].ribbonLayerCount == 3)
+        #expect(ribbonViews[0].activePreferredFrameRateRange.preferred == 120)
+        #expect(ribbonViews[0].activePreferredFrameRateRange.minimum == 60)
+    }
+
+    @Test @MainActor
+    func overlayListeningTranscriptUpdatesDoNotTriggerSwiftUIPublishedChurn() {
+        _ = NSApplication.shared
+        let panel = OverlayPanel.makePanel()
+        defer { panel.orderOut(nil) }
+
+        panel.update(state: .listening(committedText: "", partialText: "", audioLevel: 0.05), language: "en")
+        let initialPublishes = panel.debugViewStatePublishCount
+
+        for idx in 1...15 {
+            panel.update(
+                state: .listening(
+                    committedText: "word \(idx)",
+                    partialText: "partial \(idx)",
+                    audioLevel: Float(idx) * 0.03
+                ),
+                language: "en"
+            )
+        }
+
+        #expect(panel.debugViewStatePublishCount == initialPublishes)
+
+        panel.update(state: .finalizing, language: "en")
+        #expect(panel.debugViewStatePublishCount == initialPublishes + 1)
     }
 
     @Test @MainActor
