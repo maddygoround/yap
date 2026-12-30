@@ -153,25 +153,37 @@ private final class HotkeyTapCore: @unchecked Sendable {
     private var modifierTracker = ModifierKeyTracker()
     private var stateMachine: HotkeyStateMachine
     private var timeoutTimestamps: [UInt64] = []
+    private var paused = false
     private let flagsProvider: @Sendable () -> CGEventFlags
+    private let keyPressedProvider: @Sendable (Int) -> Bool
     private let clockNanoseconds: @Sendable () -> UInt64
 
     init(
-        preset: HotkeyPreset,
+        shortcut: HotkeyShortcut,
         triggerMode: TriggerMode,
         flagsProvider: @escaping @Sendable () -> CGEventFlags,
+        keyPressedProvider: @escaping @Sendable (Int) -> Bool,
         clockNanoseconds: @escaping @Sendable () -> UInt64
     ) {
-        self.stateMachine = HotkeyStateMachine(preset: preset, triggerMode: triggerMode)
+        self.stateMachine = HotkeyStateMachine(shortcut: shortcut, triggerMode: triggerMode)
         self.flagsProvider = flagsProvider
+        self.keyPressedProvider = keyPressedProvider
         self.clockNanoseconds = clockNanoseconds
     }
 
-    func updateConfiguration(preset: HotkeyPreset, triggerMode: TriggerMode) {
+    func updateConfiguration(shortcut: HotkeyShortcut, triggerMode: TriggerMode) {
         lock.withLock {
             modifierTracker.reset()
-            stateMachine.updateConfiguration(preset: preset, triggerMode: triggerMode)
+            stateMachine.updateConfiguration(shortcut: shortcut, triggerMode: triggerMode)
             timeoutTimestamps.removeAll()
+        }
+    }
+
+    func setPaused(_ isPaused: Bool) {
+        lock.withLock {
+            paused = isPaused
+            modifierTracker.reset()
+            stateMachine.reset()
         }
     }
 
@@ -195,7 +207,12 @@ private final class HotkeyTapCore: @unchecked Sendable {
         }
     }
 
-    func processTapEvent(type: CGEventType, keyCode: Int, flags: CGEventFlags) -> TapEventResult {
+    func processTapEvent(
+        type: CGEventType,
+        keyCode: Int,
+        flags: CGEventFlags,
+        isRepeat: Bool = false
+    ) -> TapEventResult {
         switch type {
         case .tapDisabledByTimeout:
             let now = clockNanoseconds()
@@ -217,11 +234,8 @@ private final class HotkeyTapCore: @unchecked Sendable {
                 }
 
                 modifierTracker.reconcile(with: currentFlags)
-                let isHotkeyPressed = ModifierKeyTracker.isKeyPressed(
-                    keyCode: stateMachine.preset.keyCode,
-                    in: currentFlags
-                )
-                let action = stateMachine.reconcile(isHotkeyPressed: isHotkeyPressed)
+                let isHotkeyPressed = isCurrentShortcutPressed(flags: currentFlags)
+                let action = paused ? .none : stateMachine.reconcile(isHotkeyPressed: isHotkeyPressed)
                 return TapEventResult(
                     action: action,
                     shouldSwallow: false,
@@ -234,11 +248,8 @@ private final class HotkeyTapCore: @unchecked Sendable {
             let currentFlags = flagsProvider()
             return lock.withLock {
                 modifierTracker.reconcile(with: currentFlags)
-                let isHotkeyPressed = ModifierKeyTracker.isKeyPressed(
-                    keyCode: stateMachine.preset.keyCode,
-                    in: currentFlags
-                )
-                let action = stateMachine.reconcile(isHotkeyPressed: isHotkeyPressed)
+                let isHotkeyPressed = isCurrentShortcutPressed(flags: currentFlags)
+                let action = paused ? .none : stateMachine.reconcile(isHotkeyPressed: isHotkeyPressed)
                 return TapEventResult(
                     action: action,
                     shouldSwallow: false,
@@ -249,7 +260,7 @@ private final class HotkeyTapCore: @unchecked Sendable {
 
         case .flagsChanged:
             return lock.withLock {
-                guard let isPressed = modifierTracker.handleFlagsChanged(keyCode: keyCode, flags: flags) else {
+                guard !paused else {
                     return TapEventResult(
                         action: .none,
                         shouldSwallow: false,
@@ -257,28 +268,78 @@ private final class HotkeyTapCore: @unchecked Sendable {
                         trippedTimeoutBreaker: false
                     )
                 }
-                let action = stateMachine.handle(.modifierChanged(keyCode: keyCode, isPressed: isPressed))
+                let pressedState = modifierTracker.handleFlagsChanged(keyCode: keyCode, flags: flags)
+                switch stateMachine.shortcut.kind {
+                case .singleModifier:
+                    guard let isPressed = pressedState else {
+                        return TapEventResult(
+                            action: .none,
+                            shouldSwallow: false,
+                            shouldReenableTap: false,
+                            trippedTimeoutBreaker: false
+                        )
+                    }
+                    let transition = stateMachine.handleWithSwallow(.modifierChanged(keyCode: keyCode, isPressed: isPressed))
+                    return TapEventResult(
+                        action: transition.action,
+                        shouldSwallow: transition.swallowKey,
+                        shouldReenableTap: false,
+                        trippedTimeoutBreaker: false
+                    )
+                case .keyCombo:
+                    let currentModifiers = HotkeyModifiers.from(cgEventFlags: flags)
+                    let transition = stateMachine.handleWithSwallow(.modifiersUpdated(currentModifiers))
+                    return TapEventResult(
+                        action: transition.action,
+                        shouldSwallow: transition.swallowKey,
+                        shouldReenableTap: false,
+                        trippedTimeoutBreaker: false
+                    )
+                }
+            }
+
+        case .keyDown:
+            return lock.withLock {
+                guard !paused else {
+                    return TapEventResult(
+                        action: .none,
+                        shouldSwallow: false,
+                        shouldReenableTap: false,
+                        trippedTimeoutBreaker: false
+                    )
+                }
+                let input: HotkeyInput
+                if keyCode == kVK_Escape {
+                    input = .escapePressed
+                } else if case .keyCombo = stateMachine.shortcut.kind {
+                    let modifiers = HotkeyModifiers.from(cgEventFlags: flags, keyCode: keyCode)
+                    input = .keyComboDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
+                } else {
+                    input = .keyDown(keyCode: keyCode)
+                }
+                let transition = stateMachine.handleWithSwallow(input)
                 return TapEventResult(
-                    action: action,
-                    shouldSwallow: false,
+                    action: transition.action,
+                    shouldSwallow: transition.swallowKey,
                     shouldReenableTap: false,
                     trippedTimeoutBreaker: false
                 )
             }
 
-        case .keyDown:
+        case .keyUp:
             return lock.withLock {
-                let input: HotkeyInput = keyCode == kVK_Escape ? .escapePressed : .keyDown(keyCode: keyCode)
-                let action = stateMachine.handle(input)
-                let shouldSwallow: Bool
-                if case .cancel(swallowKey: true) = action {
-                    shouldSwallow = true
-                } else {
-                    shouldSwallow = false
+                guard !paused, case .keyCombo = stateMachine.shortcut.kind else {
+                    return TapEventResult(
+                        action: .none,
+                        shouldSwallow: false,
+                        shouldReenableTap: false,
+                        trippedTimeoutBreaker: false
+                    )
                 }
+                let transition = stateMachine.handleWithSwallow(.keyUp(keyCode: keyCode))
                 return TapEventResult(
-                    action: action,
-                    shouldSwallow: shouldSwallow,
+                    action: transition.action,
+                    shouldSwallow: transition.swallowKey,
                     shouldReenableTap: false,
                     trippedTimeoutBreaker: false
                 )
@@ -291,6 +352,16 @@ private final class HotkeyTapCore: @unchecked Sendable {
                 shouldReenableTap: false,
                 trippedTimeoutBreaker: false
             )
+        }
+    }
+
+    private func isCurrentShortcutPressed(flags: CGEventFlags) -> Bool {
+        switch stateMachine.shortcut.kind {
+        case .singleModifier(let keyCode):
+            return ModifierKeyTracker.isKeyPressed(keyCode: keyCode, in: flags)
+        case .keyCombo(let keyCode, let requiredModifiers):
+            let currentModifiers = HotkeyModifiers.from(cgEventFlags: flags, keyCode: keyCode)
+            return keyPressedProvider(keyCode) && currentModifiers.isSuperset(of: requiredModifiers)
         }
     }
 }
@@ -393,6 +464,7 @@ private final class EventTapRunner: @unchecked Sendable {
             let mask =
                 (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
                 | (CGEventMask(1) << CGEventType.keyDown.rawValue)
+                | (CGEventMask(1) << CGEventType.keyUp.rawValue)
 
             let created: (CFMachPort, HotkeyMonitorMode)?
             if let defaultTap = CGEvent.tapCreate(
@@ -509,15 +581,21 @@ private final class EventTapRunner: @unchecked Sendable {
         let context = Unmanaged<TapCallbackContext>.fromOpaque(userInfo).takeUnretainedValue()
         let keyCode: Int
         let flags: CGEventFlags
-        if type == .flagsChanged || type == .keyDown {
+        if type == .flagsChanged || type == .keyDown || type == .keyUp {
             keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
             flags = event.flags
         } else {
             keyCode = 0
             flags = []
         }
+        let isRepeat = type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
-        let result = context.core.processTapEvent(type: type, keyCode: keyCode, flags: flags)
+        let result = context.core.processTapEvent(
+            type: type,
+            keyCode: keyCode,
+            flags: flags,
+            isRepeat: isRepeat
+        )
 
         if result.shouldReenableTap {
             context.reenableTap()
@@ -547,22 +625,57 @@ public final class HotkeyMonitor {
     private let onTapDisabledPermanently: DisabledHandler?
 
     public init(
-        preset: HotkeyPreset,
+        shortcut: HotkeyShortcut,
         triggerMode: TriggerMode,
         onTapDisabledPermanently: DisabledHandler? = nil,
         onAction: @escaping ActionHandler
     ) {
         self.core = HotkeyTapCore(
-            preset: preset,
+            shortcut: shortcut,
             triggerMode: triggerMode,
             flagsProvider: { CGEventSource.flagsState(.combinedSessionState) },
+            keyPressedProvider: { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0)) },
             clockNanoseconds: { DispatchTime.now().uptimeNanoseconds }
         )
         self.onTapDisabledPermanently = onTapDisabledPermanently
         self.onAction = onAction
     }
 
+    public convenience init(
+        preset: HotkeyPreset,
+        triggerMode: TriggerMode,
+        onTapDisabledPermanently: DisabledHandler? = nil,
+        onAction: @escaping ActionHandler
+    ) {
+        self.init(
+            shortcut: HotkeyShortcut(preset: preset),
+            triggerMode: triggerMode,
+            onTapDisabledPermanently: onTapDisabledPermanently,
+            onAction: onAction
+        )
+    }
+
     init(
+        shortcut: HotkeyShortcut,
+        triggerMode: TriggerMode,
+        flagsProvider: @escaping @Sendable () -> CGEventFlags,
+        keyPressedProvider: @escaping @Sendable (Int) -> Bool = { _ in false },
+        clockNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        onTapDisabledPermanently: DisabledHandler? = nil,
+        onAction: @escaping ActionHandler
+    ) {
+        self.core = HotkeyTapCore(
+            shortcut: shortcut,
+            triggerMode: triggerMode,
+            flagsProvider: flagsProvider,
+            keyPressedProvider: keyPressedProvider,
+            clockNanoseconds: clockNanoseconds
+        )
+        self.onTapDisabledPermanently = onTapDisabledPermanently
+        self.onAction = onAction
+    }
+
+    convenience init(
         preset: HotkeyPreset,
         triggerMode: TriggerMode,
         flagsProvider: @escaping @Sendable () -> CGEventFlags,
@@ -570,14 +683,14 @@ public final class HotkeyMonitor {
         onTapDisabledPermanently: DisabledHandler? = nil,
         onAction: @escaping ActionHandler
     ) {
-        self.core = HotkeyTapCore(
-            preset: preset,
+        self.init(
+            shortcut: HotkeyShortcut(preset: preset),
             triggerMode: triggerMode,
             flagsProvider: flagsProvider,
-            clockNanoseconds: clockNanoseconds
+            clockNanoseconds: clockNanoseconds,
+            onTapDisabledPermanently: onTapDisabledPermanently,
+            onAction: onAction
         )
-        self.onTapDisabledPermanently = onTapDisabledPermanently
-        self.onAction = onAction
     }
 
     deinit {
@@ -619,8 +732,16 @@ public final class HotkeyMonitor {
         core.reset()
     }
 
+    public func updateConfiguration(shortcut: HotkeyShortcut, triggerMode: TriggerMode) {
+        core.updateConfiguration(shortcut: shortcut, triggerMode: triggerMode)
+    }
+
     public func updateConfiguration(preset: HotkeyPreset, triggerMode: TriggerMode) {
-        core.updateConfiguration(preset: preset, triggerMode: triggerMode)
+        core.updateConfiguration(shortcut: HotkeyShortcut(preset: preset), triggerMode: triggerMode)
+    }
+
+    public func setPaused(_ isPaused: Bool) {
+        core.setPaused(isPaused)
     }
 
     public func notifySessionStartedExternally() {
@@ -638,12 +759,22 @@ public final class HotkeyMonitor {
         }
     }
 
-    func processTapEvent(type: CGEventType, keyCode: Int, flags: CGEventFlags) -> TapEventResult {
-        core.processTapEvent(type: type, keyCode: keyCode, flags: flags)
+    func processTapEvent(
+        type: CGEventType,
+        keyCode: Int,
+        flags: CGEventFlags,
+        isRepeat: Bool = false
+    ) -> TapEventResult {
+        core.processTapEvent(type: type, keyCode: keyCode, flags: flags, isRepeat: isRepeat)
     }
 
-    func handleEvent(type: CGEventType, keyCode: Int, flags: CGEventFlags) -> Bool {
-        let result = core.processTapEvent(type: type, keyCode: keyCode, flags: flags)
+    func handleEvent(
+        type: CGEventType,
+        keyCode: Int,
+        flags: CGEventFlags,
+        isRepeat: Bool = false
+    ) -> Bool {
+        let result = core.processTapEvent(type: type, keyCode: keyCode, flags: flags, isRepeat: isRepeat)
         if result.trippedTimeoutBreaker {
             runner.stop()
             onTapDisabledPermanently?(

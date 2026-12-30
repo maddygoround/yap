@@ -190,4 +190,40 @@ struct ModifierKeyTrackerTests {
         #expect(result.shouldSwallow == false)
         #expect(synchronousActionCount == 0)
     }
+
+    @Test
+    @MainActor
+    func hotkeyMonitorHandlesCustomChordAutorepeatAndPauseDuringRecording() throws {
+        let optSpace = try #require(HotkeyShortcut.keyCombo(keyCode: kVK_Space, modifiers: [.option]))
+        var actions: [HotkeyAction] = []
+        let monitor = HotkeyMonitor(
+            shortcut: optSpace,
+            triggerMode: .hold,
+            flagsProvider: { [] },
+            onAction: { actions.append($0) }
+        )
+
+        // Hold Option + Space triggers start and swallows keyDown/repeat/keyUp
+        #expect(monitor.handleEvent(type: .keyDown, keyCode: kVK_Space, flags: .maskAlternate, isRepeat: false) == true)
+        #expect(actions == [.start])
+        #expect(monitor.handleEvent(type: .keyDown, keyCode: kVK_Space, flags: .maskAlternate, isRepeat: true) == true)
+        #expect(actions == [.start])
+        #expect(monitor.handleEvent(type: .keyUp, keyCode: kVK_Space, flags: .maskAlternate) == true)
+        #expect(actions == [.start, .stop])
+
+        // Pausing while recording passes events straight through without triggering actions
+        monitor.setPaused(true)
+        #expect(monitor.handleEvent(type: .keyDown, keyCode: kVK_Space, flags: .maskAlternate, isRepeat: false) == false)
+        #expect(actions == [.start, .stop])
+
+        // Resuming with a new Fn single-modifier shortcut triggers immediately
+        let fnShortcut = try #require(HotkeyShortcut.modifier(keyCode: kVK_Function))
+        monitor.updateConfiguration(shortcut: fnShortcut, triggerMode: .hold)
+        monitor.setPaused(false)
+
+        #expect(monitor.handleEvent(type: .flagsChanged, keyCode: kVK_Function, flags: .maskSecondaryFn) == false)
+        #expect(actions == [.start, .stop, .start])
+        #expect(monitor.handleEvent(type: .flagsChanged, keyCode: kVK_Function, flags: []) == false)
+        #expect(actions == [.start, .stop, .start, .stop])
+    }
 }

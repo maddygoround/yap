@@ -142,4 +142,57 @@ struct HotkeyStateMachineTests {
         #expect(machine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: false)) == .stop)
         #expect(machine.handle(.escapePressed) == .none)
     }
+
+    @Test
+    func keyComboHoldModeStartsOnPressSwallowsRepeatsAndStopsOnKeyOrModifierRelease() throws {
+        let optSpace = try #require(HotkeyShortcut.keyCombo(keyCode: kVK_Space, modifiers: [.option]))
+        var machine = HotkeyStateMachine(shortcut: optSpace, triggerMode: .hold)
+
+        // Pressing Space without Option does nothing and is not swallowed
+        let bareSpace = machine.handleWithSwallow(.keyComboDown(keyCode: kVK_Space, modifiers: [], isRepeat: false))
+        #expect(bareSpace == HotkeyTransition(action: .none, swallowKey: false))
+
+        // Holding Option + Space starts and swallows keyDown, autorepeats, and keyUp
+        let start = machine.handleWithSwallow(.keyComboDown(keyCode: kVK_Space, modifiers: [.option], isRepeat: false))
+        #expect(start == HotkeyTransition(action: .start, swallowKey: true))
+
+        let repeatEvent = machine.handleWithSwallow(.keyComboDown(keyCode: kVK_Space, modifiers: [.option], isRepeat: true))
+        #expect(repeatEvent == HotkeyTransition(action: .none, swallowKey: true))
+
+        let stopOnKeyUp = machine.handleWithSwallow(.keyUp(keyCode: kVK_Space))
+        #expect(stopOnKeyUp == HotkeyTransition(action: .stop, swallowKey: true))
+
+        // Releasing Option before Space also stops cleanly, and trailing Space keyUp is swallowed
+        let start2 = machine.handleWithSwallow(.keyComboDown(keyCode: kVK_Space, modifiers: [.option], isRepeat: false))
+        #expect(start2 == HotkeyTransition(action: .start, swallowKey: true))
+
+        let stopOnModRelease = machine.handleWithSwallow(.modifiersUpdated([]))
+        #expect(stopOnModRelease == HotkeyTransition(action: .stop, swallowKey: false))
+
+        let trailingKeyUp = machine.handleWithSwallow(.keyUp(keyCode: kVK_Space))
+        #expect(trailingKeyUp == HotkeyTransition(action: .none, swallowKey: true))
+    }
+
+    @Test
+    func bareFunctionKeyAndChordToggleModesWorkCleanly() throws {
+        let f5 = try #require(HotkeyShortcut.keyCombo(keyCode: kVK_F5, modifiers: []))
+        var holdF5 = HotkeyStateMachine(shortcut: f5, triggerMode: .hold)
+
+        #expect(holdF5.handleWithSwallow(.keyComboDown(keyCode: kVK_F5, modifiers: [], isRepeat: false))
+            == HotkeyTransition(action: .start, swallowKey: true))
+        #expect(holdF5.handleWithSwallow(.keyUp(keyCode: kVK_F5))
+            == HotkeyTransition(action: .stop, swallowKey: true))
+
+        let ctrlSpace = try #require(HotkeyShortcut.keyCombo(keyCode: kVK_Space, modifiers: [.control]))
+        var toggleChord = HotkeyStateMachine(shortcut: ctrlSpace, triggerMode: .toggle)
+
+        #expect(toggleChord.handleWithSwallow(.keyComboDown(keyCode: kVK_Space, modifiers: [.control], isRepeat: false))
+            == HotkeyTransition(action: .start, swallowKey: true))
+        #expect(toggleChord.handleWithSwallow(.keyUp(keyCode: kVK_Space))
+            == HotkeyTransition(action: .none, swallowKey: true))
+        #expect(toggleChord.handleWithSwallow(.keyComboDown(keyCode: kVK_Space, modifiers: [.control], isRepeat: false))
+            == HotkeyTransition(action: .stop, swallowKey: true))
+        #expect(toggleChord.handleWithSwallow(.keyUp(keyCode: kVK_Space))
+            == HotkeyTransition(action: .none, swallowKey: true))
+    }
 }
