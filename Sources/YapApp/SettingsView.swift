@@ -18,21 +18,58 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            Section("Dictation") {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(dictationHeadline)
+                            .font(.headline)
+                        Text("Shortcut: \(settings.shortcutSummary) · Esc cancels")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    dictationControls
+                }
+
+                HStack(spacing: 8) {
+                    Text("Global Shortcut Listener")
+                    Spacer()
+                    statusPill(
+                        label: hotkeyStatusLabel,
+                        color: hotkeyStatusColor
+                    )
+                    if !appDelegate.hotkeyMonitorActive {
+                        Button("Retry") {
+                            appDelegate.retryHotkeyMonitor()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if let disabledReason = appDelegate.hotkeyDisabledReason {
+                    errorBanner(title: "Shortcut listener paused", detail: disabledReason)
+                } else if !appDelegate.hotkeyMonitorActive {
+                    Text(hotkeyInactiveGuidance)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section("Dictation Trigger") {
                 Picker("Trigger Key", selection: $settings.hotkey) {
                     ForEach(HotkeyPreset.allCases, id: \.self) { preset in
-                        Text(Self.hotkeyLabel(preset)).tag(preset)
+                        Text(preset.displayName).tag(preset)
                     }
                 }
 
                 Picker("Mode", selection: $settings.triggerMode) {
                     ForEach(TriggerMode.allCases, id: \.self) { mode in
-                        Text(Self.triggerModeLabel(mode)).tag(mode)
+                        Text(mode.displayName).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
 
-                Text("Esc cancels · modifier chords are ignored.")
+                Text("Hold mode: hold \(settings.hotkey.displayName) to speak, release to insert. Toggle mode: tap once to start, tap again to insert. Esc or the overlay buttons stop anytime.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -128,6 +165,7 @@ struct SettingsView: View {
                     title: "Microphone",
                     granted: appDelegate.permissionStatus.microphoneGranted,
                     canRequest: appDelegate.canRequestMicrophone,
+                    requestTitle: "Request",
                     onRequest: appDelegate.requestMicrophonePermission,
                     onOpenSettings: appDelegate.openMicrophoneSettings
                 )
@@ -135,25 +173,38 @@ struct SettingsView: View {
                 permissionRow(
                     title: "Accessibility",
                     granted: appDelegate.permissionStatus.accessibilityGranted,
-                    canRequest: false,
-                    onRequest: {},
+                    canRequest: !appDelegate.permissionStatus.accessibilityGranted,
+                    requestTitle: "Grant",
+                    onRequest: appDelegate.requestAccessibilityPermission,
                     onOpenSettings: appDelegate.openAccessibilitySettings
                 )
 
-                HStack {
+                permissionRow(
+                    title: "Input Monitoring",
+                    granted: appDelegate.permissionStatus.inputMonitoringGranted,
+                    canRequest: !appDelegate.permissionStatus.inputMonitoringGranted,
+                    requestTitle: "Grant",
+                    onRequest: appDelegate.requestInputMonitoringPermission,
+                    onOpenSettings: appDelegate.openInputMonitoringSettings
+                )
+
+                HStack(spacing: 8) {
                     Button("Refresh") {
                         appDelegate.refreshPermissions()
+                    }
+                    Button("Restart yap") {
+                        appDelegate.relaunchApp()
                     }
                     Spacer()
                 }
 
-                Text("After rebuilding yap, toggle it off and back on in Accessibility if permissions look stale.")
+                Text("Grant Microphone, Accessibility, and Input Monitoring so global shortcuts and cursor paste work everywhere. If macOS still ignores shortcuts after granting permissions or rebuilding, click Restart yap.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .frame(minWidth: 440, minHeight: 560)
+        .frame(minWidth: 480, minHeight: 640)
         .onAppear {
             portText = String(settings.httpPort)
             appDelegate.refreshPermissions()
@@ -165,25 +216,105 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
+    private var dictationControls: some View {
+        switch appDelegate.dictationState {
+        case .listening:
+            HStack(spacing: 6) {
+                Button("Stop & Insert") {
+                    appDelegate.stopDictation()
+                }
+                .buttonStyle(.borderedProminent)
+                Button("Cancel") {
+                    appDelegate.cancelDictation()
+                }
+            }
+        case .finalizing:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Button("Cancel") {
+                    appDelegate.cancelDictation()
+                }
+            }
+        case .idle, .cancelled, .error:
+            Button("Start Dictation") {
+                appDelegate.toggleDictation()
+            }
+            .disabled(!appDelegate.hasLoadedModels)
+        }
+    }
+
+    private var dictationHeadline: String {
+        switch appDelegate.dictationState {
+        case .listening:
+            return "Listening…"
+        case .finalizing:
+            return "Finalizing…"
+        case .cancelled(let reason):
+            return reason
+        case .error(let message):
+            return message
+        case .idle:
+            return appDelegate.hasLoadedModels ? "Ready to Dictate" : "Models Unavailable"
+        }
+    }
+
+    private var hotkeyStatusLabel: String {
+        switch appDelegate.hotkeyMonitorMode {
+        case .activeTap:
+            return "Active"
+        case .listenOnlyTap:
+            return "Listen-Only"
+        case .inactive:
+            return "Inactive"
+        }
+    }
+
+    private var hotkeyStatusColor: Color {
+        switch appDelegate.hotkeyMonitorMode {
+        case .activeTap:
+            return .green
+        case .listenOnlyTap:
+            return .orange
+        case .inactive:
+            return .red
+        }
+    }
+
+    private var hotkeyInactiveGuidance: String {
+        if !appDelegate.permissionStatus.accessibilityGranted
+            && !appDelegate.permissionStatus.inputMonitoringGranted
+        {
+            return "Enable Accessibility and Input Monitoring below so holding \(settings.hotkey.displayName) triggers dictation."
+        }
+        return "Permissions are checked, but macOS has not enabled the global shortcut tap yet. Enable Input Monitoring if off, then click Restart yap."
+    }
+
+    private func statusPill(label: String, color: Color) -> some View {
+        Text(label)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+    }
+
+    @ViewBuilder
     private func permissionRow(
         title: String,
         granted: Bool,
         canRequest: Bool,
+        requestTitle: String,
         onRequest: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 8) {
             Text(title)
             Spacer()
-            Text(granted ? "Granted" : "Missing")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(granted ? .green : .red)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
-                .background((granted ? Color.green : Color.red).opacity(0.14), in: Capsule())
+            statusPill(label: granted ? "Granted" : "Missing", color: granted ? .green : .red)
 
             if !granted && canRequest {
-                Button("Request", action: onRequest)
+                Button(requestTitle, action: onRequest)
                     .controlSize(.small)
             }
             Button("Open System Settings", action: onOpenSettings)
@@ -234,28 +365,6 @@ struct SettingsView: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             didCopySnippet = false
-        }
-    }
-
-    private static func hotkeyLabel(_ preset: HotkeyPreset) -> String {
-        switch preset {
-        case .rightOption:
-            return "Right Option (⌥)"
-        case .leftOption:
-            return "Left Option (⌥)"
-        case .rightCommand:
-            return "Right Command (⌘)"
-        case .control:
-            return "Control (⌃)"
-        }
-    }
-
-    private static func triggerModeLabel(_ mode: TriggerMode) -> String {
-        switch mode {
-        case .hold:
-            return "Hold"
-        case .toggle:
-            return "Toggle"
         }
     }
 

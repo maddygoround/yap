@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Carbon.HIToolbox
 import Combine
 import Foundation
 import SwiftUI
@@ -100,10 +101,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var serverError: String?
     @Published private(set) var permissionStatus = PermissionStatus(
         microphoneGranted: false,
-        accessibilityGranted: false
+        accessibilityGranted: false,
+        inputMonitoringGranted: false
     )
     @Published private(set) var canRequestMicrophone = false
-    @Published private(set) var hotkeyMonitorActive = false
+    @Published private(set) var hotkeyMonitorMode: HotkeyMonitorMode = .inactive
+    @Published private(set) var hotkeyDisabledReason: String?
 
     private let overlayPanel = OverlayPanel.makePanel()
     private let languageBox = SelectedLanguageBox(language: AppSettings.defaultLanguage)
@@ -115,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     private var statusBarController: StatusBarController?
     private var settingsWindow: NSWindow?
     private var permissionRecoveryTimer: Timer?
+    private var localKeyMonitor: Any?
     private var cancellables = Set<AnyCancellable>()
 
     private var activeSessionLanguage: String = AppSettings.defaultLanguage
@@ -128,6 +132,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         models != nil
     }
 
+    var hotkeyMonitorActive: Bool {
+        hotkeyMonitorMode.isActive
+    }
+
     var needsPermissionAttention: Bool {
         models != nil && (
             !hotkeyMonitorActive
@@ -137,17 +145,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        NSApp.setActivationPolicy(.regular)
         installMainMenu()
+        configureOverlayActions()
+        installLocalEscapeMonitor()
         loadModelsAndConfigureDictation()
         refreshPermissions()
         observeSettings()
         statusBarController = StatusBarController(appDelegate: self)
+        openSettings()
 
         if settings.httpApiEnabled && models != nil {
             desiredServerGeneration &+= 1
             requestServerReconcile()
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettings()
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -157,6 +173,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     func applicationWillTerminate(_ notification: Notification) {
         permissionRecoveryTimer?.invalidate()
         permissionRecoveryTimer = nil
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+        dictationController?.cancel()
         hotkeyMonitor?.stop()
         overlayPanel.orderOut(nil)
         serverTransitionTask?.cancel()
@@ -183,7 +204,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             break
         case .idle, .cancelled, .error:
             dictationController.start()
+            if dictationController.state.isActiveSession {
+                hotkeyMonitor?.notifySessionStartedExternally()
+            }
         }
+    }
+
+    func stopDictation() {
+        dictationController?.stop()
     }
 
     func cancelDictation() {
@@ -204,12 +232,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func refreshPermissions() {
-        permissionStatus = permissions.status()
-        canRequestMicrophone = AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
-        if permissionStatus.accessibilityGranted {
-            ensureHotkeyMonitorRunning()
+        let newStatus = permissions.status()
+        if permissionStatus != newStatus {
+            permissionStatus = newStatus
         }
+
+        let newCanRequestMic = AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
+        if canRequestMicrophone != newCanRequestMic {
+            canRequestMicrophone = newCanRequestMic
+        }
+
+        if newStatus.accessibilityGranted || newStatus.inputMonitoringGranted {
+            ensureHotkeyMonitorRunning()
+        } else {
+            syncHotkeyMonitorMode()
+        }
+
         updatePermissionRecoveryTimer()
+    }
+
+    func retryHotkeyMonitor() {
+        hotkeyDisabledReason = nil
+        hotkeyMonitor?.stop()
+        refreshPermissions()
     }
 
     func requestMicrophonePermission() {
@@ -220,12 +265,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
+    func requestAccessibilityPermission() {
+        permissions.requestAccessibility()
+        refreshPermissions()
+    }
+
+    func requestInputMonitoringPermission() {
+        permissions.requestInputMonitoring()
+        refreshPermissions()
+    }
+
     func openMicrophoneSettings() {
         permissions.openMicrophoneSettings()
     }
 
     func openAccessibilitySettings() {
         permissions.openAccessibilitySettings()
+    }
+
+    func openInputMonitoringSettings() {
+        permissions.openInputMonitoringSettings()
+    }
+
+    func relaunchApp() {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app" else {
+            NSApp.terminate(nil)
+            return
+        }
+
+        dictationController?.cancel()
+        hotkeyMonitor?.stop()
+        serverTransitionTask?.cancel()
+
+        Task { @MainActor [weak self] in
+            if let self {
+                let serversToStop = self.serverBox.beginTermination()
+                for server in serversToStop {
+                    await Self.stopOffMainActor(server)
+                }
+            }
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration) { _, _ in
+                DispatchQueue.main.async {
+                    NSApp.terminate(nil)
+                }
+            }
+        }
     }
 
     func openSettings() {
@@ -239,10 +326,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         let rootView = SettingsView(appDelegate: self, settings: settings)
         let hostingController = NSHostingController(rootView: rootView)
         let window = NSWindow(contentViewController: hostingController)
-        window.title = "yap Settings"
+        window.title = "yap"
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.isReleasedWhenClosed = false
-        window.setContentSize(NSSize(width: 460, height: 610))
+        window.setContentSize(NSSize(width: 500, height: 700))
         window.center()
         settingsWindow = window
 
@@ -252,6 +339,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     func quit() {
         NSApp.terminate(nil)
+    }
+
+    private func configureOverlayActions() {
+        overlayPanel.onStop = { [weak self] in
+            self?.stopDictation()
+        }
+        overlayPanel.onCancel = { [weak self] in
+            self?.cancelDictation()
+        }
+    }
+
+    private func installLocalEscapeMonitor() {
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.keyCode == UInt16(kVK_Escape), self.dictationState.isActiveSession else {
+                return event
+            }
+            self.cancelDictation()
+            return nil
+        }
     }
 
     private func loadModelsAndConfigureDictation() {
@@ -290,6 +396,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             let monitor = HotkeyMonitor(
                 preset: settings.hotkey,
                 triggerMode: settings.triggerMode,
+                onTapDisabledPermanently: { [weak self] reason in
+                    guard let self else { return }
+                    self.hotkeyDisabledReason = reason
+                    self.syncHotkeyMonitorMode()
+                    self.updatePermissionRecoveryTimer()
+                },
                 onAction: { [weak self] action in
                     guard let self, let controller = self.dictationController else { return }
                     self.hotkeyMonitor?.dispatch(action, to: controller)
@@ -300,20 +412,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         } catch {
             self.models = nil
             self.modelLoadError = error.localizedDescription
-            self.hotkeyMonitorActive = false
+            self.hotkeyMonitorMode = .inactive
         }
     }
 
     private func ensureHotkeyMonitorRunning() {
         guard let hotkeyMonitor else {
-            hotkeyMonitorActive = false
+            syncHotkeyMonitorMode()
             return
         }
-        hotkeyMonitorActive = hotkeyMonitor.start()
+        if hotkeyDisabledReason != nil {
+            syncHotkeyMonitorMode()
+            return
+        }
+        if !hotkeyMonitor.isRunning {
+            _ = hotkeyMonitor.start()
+        }
+        syncHotkeyMonitorMode()
+    }
+
+    private func syncHotkeyMonitorMode() {
+        let currentMode = hotkeyMonitor?.mode ?? .inactive
+        if hotkeyMonitorMode != currentMode {
+            hotkeyMonitorMode = currentMode
+        }
     }
 
     private func updatePermissionRecoveryTimer() {
-        if needsPermissionAttention {
+        if needsPermissionAttention && hotkeyDisabledReason == nil {
             guard permissionRecoveryTimer == nil else { return }
             let timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -333,6 +459,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
+        let settingsItem = NSMenuItem(
+            title: "Open yap Window…",
+            action: #selector(handleOpenSettingsMenuItem),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
         appMenu.addItem(
             withTitle: "Quit yap",
             action: #selector(NSApplication.terminate(_:)),
@@ -359,6 +493,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         NSApp.mainMenu = mainMenu
     }
 
+    @objc private func handleOpenSettingsMenuItem() {
+        openSettings()
+    }
+
     private func handleDictationStateChange(_ newState: DictationState) {
         let wasActive = wasDictationActive
         let isActive = newState.isActiveSession
@@ -371,11 +509,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         dictationState = newState
         overlayPanel.update(
             state: newState,
-            language: isActive ? activeSessionLanguage : settings.language
+            language: isActive ? activeSessionLanguage : settings.language,
+            shortcutHint: overlayShortcutHint()
         )
 
         if wasActive && !isActive {
             hotkeyMonitor?.notifySessionEndedExternally()
+        }
+    }
+
+    private func overlayShortcutHint() -> String {
+        switch settings.triggerMode {
+        case .hold:
+            return "Release \(settings.hotkey.shortLabel) or click ■"
+        case .toggle:
+            return "Tap \(settings.hotkey.shortLabel) or click ■"
         }
     }
 

@@ -34,7 +34,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         button.image = symbol
         button.imagePosition = .imageOnly
         button.setAccessibilityLabel("yap")
-        button.toolTip = "yap"
+        button.toolTip = "yap — \(appDelegate.settings.shortcutSummary)"
 
         badgeView.wantsLayer = true
         badgeView.layer?.cornerRadius = 3
@@ -59,6 +59,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 }
             }
             .store(in: &cancellables)
+
+        appDelegate.settings.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.statusItem.button?.toolTip = self.map {
+                        "yap — \($0.appDelegate.settings.shortcutSummary)"
+                    }
+                }
+            }
+            .store(in: &cancellables)
     }
 
     private func updateBadge() {
@@ -67,7 +78,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         case .listening, .finalizing:
             color = .systemRed
         case .idle, .cancelled, .error:
-            if appDelegate.modelLoadError != nil || appDelegate.serverError != nil || appDelegate.needsPermissionAttention {
+            if appDelegate.modelLoadError != nil
+                || appDelegate.serverError != nil
+                || appDelegate.hotkeyDisabledReason != nil
+                || appDelegate.needsPermissionAttention
+            {
                 color = .systemOrange
             } else if case .running = appDelegate.serverStatus {
                 color = .systemGreen
@@ -91,24 +106,52 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         statusLine.isEnabled = false
         menu.addItem(statusLine)
 
+        let shortcutLine = NSMenuItem(
+            title: "Shortcut: \(appDelegate.settings.shortcutSummary) · Esc cancels",
+            action: nil,
+            keyEquivalent: ""
+        )
+        shortcutLine.isEnabled = false
+        menu.addItem(shortcutLine)
+
         menu.addItem(.separator())
 
         let dictationItem: NSMenuItem
         switch appDelegate.dictationState {
         case .listening:
-            dictationItem = NSMenuItem(title: "Stop Dictation", action: #selector(handleToggleDictation), keyEquivalent: "")
+            dictationItem = NSMenuItem(
+                title: "Stop & Insert Dictation",
+                action: #selector(handleToggleDictation),
+                keyEquivalent: ""
+            )
             dictationItem.target = self
             menu.addItem(dictationItem)
 
-            let cancelItem = NSMenuItem(title: "Cancel Dictation", action: #selector(handleCancelDictation), keyEquivalent: "")
+            let cancelItem = NSMenuItem(
+                title: "Cancel Dictation (Esc)",
+                action: #selector(handleCancelDictation),
+                keyEquivalent: ""
+            )
             cancelItem.target = self
             menu.addItem(cancelItem)
         case .finalizing:
             dictationItem = NSMenuItem(title: "Finalizing…", action: nil, keyEquivalent: "")
             dictationItem.isEnabled = false
             menu.addItem(dictationItem)
+
+            let cancelItem = NSMenuItem(
+                title: "Cancel Dictation (Esc)",
+                action: #selector(handleCancelDictation),
+                keyEquivalent: ""
+            )
+            cancelItem.target = self
+            menu.addItem(cancelItem)
         case .idle, .cancelled, .error:
-            dictationItem = NSMenuItem(title: "Start Dictation", action: #selector(handleToggleDictation), keyEquivalent: "")
+            dictationItem = NSMenuItem(
+                title: "Start Dictation (\(appDelegate.settings.compactShortcutSummary))",
+                action: #selector(handleToggleDictation),
+                keyEquivalent: ""
+            )
             dictationItem.target = self
             dictationItem.isEnabled = appDelegate.hasLoadedModels
             menu.addItem(dictationItem)
@@ -124,9 +167,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(handleOpenSettings), keyEquivalent: ",")
-        settingsItem.target = self
-        menu.addItem(settingsItem)
+        let openWindowItem = NSMenuItem(
+            title: "Open yap Window…",
+            action: #selector(handleOpenSettings),
+            keyEquivalent: ","
+        )
+        openWindowItem.target = self
+        menu.addItem(openWindowItem)
 
         let quitItem = NSMenuItem(title: "Quit yap", action: #selector(handleQuit), keyEquivalent: "q")
         quitItem.target = self
@@ -135,7 +182,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func statusSummaryText() -> String {
         if appDelegate.modelLoadError != nil {
-            return "Models unavailable — check Settings"
+            return "Models unavailable — open yap"
         }
         switch appDelegate.dictationState {
         case .listening:
@@ -147,8 +194,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         case .error(let message):
             return message
         case .idle:
+            if appDelegate.hotkeyDisabledReason != nil {
+                return "Hotkey paused — open yap"
+            }
             if appDelegate.needsPermissionAttention {
-                return "Permissions needed — open Settings"
+                return "Shortcut setup needed — open yap"
             }
             return "Ready · \(appDelegate.settings.language) · Offline"
         }
