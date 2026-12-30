@@ -1,5 +1,7 @@
 import AVFoundation
+import Dispatch
 import Foundation
+import Synchronization
 import YapEngine
 
 public protocol AudioCapturing: AnyObject {
@@ -24,9 +26,12 @@ public enum MicCaptureError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
-private final class TapSession: @unchecked Sendable {
-    private let lock = NSLock()
-    private var active = true
+private struct UncheckedPCMBufferBox: @unchecked Sendable {
+    let buffer: AVAudioPCMBuffer
+}
+
+final class MicCaptureSession: @unchecked Sendable {
+    private let active = Atomic<Bool>(true)
     private let converter: AVAudioConverter
     private let inputFormat: AVAudioFormat
     private let outputFormat: AVAudioFormat
@@ -45,13 +50,11 @@ private final class TapSession: @unchecked Sendable {
     }
 
     func deactivate() {
-        lock.withLock {
-            active = false
-        }
+        active.store(false, ordering: .releasing)
     }
 
-    private var isActive: Bool {
-        lock.withLock { active }
+    var isActive: Bool {
+        active.load(ordering: .acquiring)
     }
 
     func process(_ inputBuffer: AVAudioPCMBuffer) {
@@ -109,16 +112,49 @@ private final class TapSession: @unchecked Sendable {
 }
 
 public final class MicCapture: AudioCapturing, @unchecked Sendable {
-    private static let tapBufferSize: AVAudioFrameCount = 1024
-
     private let lock = NSLock()
+    private let processingQueue = DispatchQueue(label: "yap.mac.mic.processing", qos: .userInteractive)
     private var engine: AVAudioEngine?
-    private var tapSession: TapSession?
+    private var sinkNode: AVAudioSinkNode?
+    private var captureSession: MicCaptureSession?
 
     public init() {}
 
     deinit {
         stop()
+    }
+
+    static func copyPCMBuffer(
+        from audioBufferList: UnsafePointer<AudioBufferList>,
+        frameCount: AVAudioFrameCount,
+        format: AVAudioFormat
+    ) -> AVAudioPCMBuffer? {
+        guard frameCount > 0,
+              let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount)
+        else {
+            return nil
+        }
+        pcmBuffer.frameLength = frameCount
+
+        let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
+        let dstList = UnsafeMutableAudioBufferListPointer(pcmBuffer.mutableAudioBufferList)
+        let bufferCount = min(srcList.count, dstList.count)
+        guard bufferCount > 0 else {
+            return nil
+        }
+
+        for index in 0..<bufferCount {
+            guard let srcData = srcList[index].mData,
+                  let dstData = dstList[index].mData
+            else {
+                continue
+            }
+            let byteCount = min(Int(srcList[index].mDataByteSize), Int(dstList[index].mDataByteSize))
+            if byteCount > 0 {
+                memcpy(dstData, srcData, byteCount)
+            }
+        }
+        return pcmBuffer
     }
 
     public func start(onSamples: @escaping @Sendable ([Float], Float) -> Void) throws {
@@ -149,44 +185,70 @@ public final class MicCapture: AudioCapturing, @unchecked Sendable {
         }
         converter.downmix = true
 
-        let session = TapSession(
+        let session = MicCaptureSession(
             converter: converter,
             inputFormat: inputFormat,
             outputFormat: targetFormat,
             onSamples: onSamples
         )
+        let queue = processingQueue
 
-        inputNode.installTap(onBus: 0, bufferSize: Self.tapBufferSize, format: inputFormat) { buffer, _ in
-            session.process(buffer)
+        // AVAudioSinkNode receives native hardware IO slices (~10.6 ms at 48 kHz)
+        // instead of AVAudioNode.installTap's macOS-clamped ~100 ms buffered chunks.
+        let sinkNode = AVAudioSinkNode { _, frameCount, audioBufferList in
+            guard session.isActive, frameCount > 0 else {
+                return noErr
+            }
+            guard let copied = MicCapture.copyPCMBuffer(
+                from: audioBufferList,
+                frameCount: frameCount,
+                format: inputFormat
+            ) else {
+                return noErr
+            }
+            let box = UncheckedPCMBufferBox(buffer: copied)
+            queue.async {
+                session.process(box.buffer)
+            }
+            return noErr
         }
+
+        engine.attach(sinkNode)
+        engine.connect(inputNode, to: sinkNode, format: inputFormat)
 
         do {
             try engine.start()
         } catch {
             session.deactivate()
-            inputNode.removeTap(onBus: 0)
             engine.stop()
+            engine.disconnectNodeInput(sinkNode)
+            engine.detach(sinkNode)
             throw error
         }
 
         lock.withLock {
             self.engine = engine
-            self.tapSession = session
+            self.sinkNode = sinkNode
+            self.captureSession = session
         }
     }
 
     public func stop() {
-        let resources: (AVAudioEngine?, TapSession?) = lock.withLock {
-            let current = (engine, tapSession)
+        let resources: (AVAudioEngine?, AVAudioSinkNode?, MicCaptureSession?) = lock.withLock {
+            let current = (engine, sinkNode, captureSession)
             engine = nil
-            tapSession = nil
+            sinkNode = nil
+            captureSession = nil
             return current
         }
 
-        resources.1?.deactivate()
+        resources.2?.deactivate()
         if let engine = resources.0 {
-            engine.inputNode.removeTap(onBus: 0)
             engine.stop()
+            if let sinkNode = resources.1 {
+                engine.disconnectNodeInput(sinkNode)
+                engine.detach(sinkNode)
+            }
         }
     }
 }
