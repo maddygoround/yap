@@ -74,4 +74,20 @@ struct AppSettingsTests {
         #expect(HotkeyPreset.control.keyCode == kVK_Control)
         #expect(HotkeyPreset.control.keyCode == 59)
     }
+
+    @Test
+    func shortcutSummaryReflectsPresetAndTriggerMode() {
+        let suiteName = "yap.tests.settings.shortcut.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.shortcutSummary == "Hold Right Option (⌥)")
+        #expect(settings.compactShortcutSummary == "Hold Right ⌥")
+
+        settings.hotkey = .leftOption
+        settings.triggerMode = .toggle
+        #expect(settings.shortcutSummary == "Tap Left Option (⌥)")
+        #expect(settings.compactShortcutSummary == "Tap Left ⌥")
+    }
 }

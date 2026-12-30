@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 private struct VisualEffectBackground: NSViewRepresentable {
@@ -14,6 +15,21 @@ private struct VisualEffectBackground: NSViewRepresentable {
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
         nsView.state = .active
     }
+}
+
+private final class NonActivatingHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+}
+
+@MainActor
+private final class OverlayViewModel: ObservableObject {
+    @Published var state: DictationState = .idle
+    @Published var language: String = AppSettings.defaultLanguage
+    @Published var shortcutHint: String = ""
+    var onStop: (@MainActor () -> Void)?
+    var onCancel: (@MainActor () -> Void)?
 }
 
 private struct WaveformView: View {
@@ -39,13 +55,31 @@ private struct WaveformView: View {
     }
 }
 
+private struct PillActionButton: View {
+    let systemName: String
+    let tint: Color
+    let helpText: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(tint)
+                .frame(width: 22, height: 22)
+                .background(Color.white.opacity(0.14), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+    }
+}
+
 private struct OverlayCapsuleView: View {
-    let state: DictationState
-    let language: String
+    @ObservedObject var model: OverlayViewModel
 
     var body: some View {
         Group {
-            switch state {
+            switch model.state {
             case .idle:
                 EmptyView()
 
@@ -53,7 +87,23 @@ private struct OverlayCapsuleView: View {
                 pillContent {
                     WaveformView(audioLevel: audioLevel)
                     transcriptText(committed: committedText, partial: partialText)
-                    languageTag(language)
+                    languageTag(model.language)
+                    if let onStop = model.onStop {
+                        PillActionButton(
+                            systemName: "stop.fill",
+                            tint: Color(red: 0.35, green: 0.90, blue: 0.52),
+                            helpText: "Stop and insert text",
+                            action: onStop
+                        )
+                    }
+                    if let onCancel = model.onCancel {
+                        PillActionButton(
+                            systemName: "xmark",
+                            tint: Color(red: 1.0, green: 0.45, blue: 0.42),
+                            helpText: "Cancel dictation (Esc)",
+                            action: onCancel
+                        )
+                    }
                 }
 
             case .finalizing:
@@ -64,6 +114,14 @@ private struct OverlayCapsuleView: View {
                     Text("Finalizing…")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.white)
+                    if let onCancel = model.onCancel {
+                        PillActionButton(
+                            systemName: "xmark",
+                            tint: Color(red: 1.0, green: 0.45, blue: 0.42),
+                            helpText: "Cancel dictation (Esc)",
+                            action: onCancel
+                        )
+                    }
                 }
 
             case .cancelled(let reason):
@@ -93,22 +151,22 @@ private struct OverlayCapsuleView: View {
                 }
             }
         }
-        .frame(maxWidth: 500)
+        .frame(maxWidth: 540)
     }
 
     @ViewBuilder
     private func pillContent<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 9) {
             content()
         }
         .padding(.leading, 12)
-        .padding(.trailing, 14)
-        .padding(.vertical, 9)
+        .padding(.trailing, 10)
+        .padding(.vertical, 8)
         .frame(minHeight: 40)
         .background {
             ZStack {
                 VisualEffectBackground()
-                Color(red: 0.08, green: 0.09, blue: 0.11).opacity(0.68)
+                Color(red: 0.08, green: 0.09, blue: 0.11).opacity(0.72)
             }
             .clipShape(Capsule())
         }
@@ -122,9 +180,12 @@ private struct OverlayCapsuleView: View {
     @ViewBuilder
     private func transcriptText(committed: String, partial: String) -> some View {
         if committed.isEmpty && partial.isEmpty {
-            Text("Listening…")
+            let prompt = model.shortcutHint.isEmpty
+                ? "Listening…"
+                : "Listening… · \(model.shortcutHint)"
+            Text(prompt)
                 .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.6))
+                .foregroundStyle(Color.white.opacity(0.65))
                 .lineLimit(1)
         } else {
             let committedPart = Text(committed)
@@ -150,17 +211,57 @@ private struct OverlayCapsuleView: View {
     }
 }
 
+private enum OverlayLayoutSignature: Equatable {
+    case idle
+    case listening(committedText: String, partialText: String, language: String, shortcutHint: String)
+    case finalizing
+    case cancelled(reason: String)
+    case error(message: String)
+
+    init(state: DictationState, language: String, shortcutHint: String) {
+        switch state {
+        case .idle:
+            self = .idle
+        case .listening(let committed, let partial, _):
+            self = .listening(
+                committedText: committed,
+                partialText: partial,
+                language: language,
+                shortcutHint: shortcutHint
+            )
+        case .finalizing:
+            self = .finalizing
+        case .cancelled(let reason):
+            self = .cancelled(reason: reason)
+        case .error(let message):
+            self = .error(message: message)
+        }
+    }
+}
+
 public final class OverlayPanel: NSPanel {
     public nonisolated static let waveformRestingBarHeight: CGFloat = 4
     public nonisolated static let waveformMaxBarHeight: CGFloat = 16
     private nonisolated static let waveformGain: Float = 6.0
 
     private static let bottomMargin: CGFloat = 24
-    private static let minWidth: CGFloat = 148
-    private static let maxWidth: CGFloat = 520
+    private static let minWidth: CGFloat = 180
+    private static let maxWidth: CGFloat = 560
     private static let minHeight: CGFloat = 40
 
-    private let hostingView: NSHostingView<OverlayCapsuleView>
+    private let viewModel: OverlayViewModel
+    private let hostingView: NonActivatingHostingView<OverlayCapsuleView>
+    private var lastLayoutSignature: OverlayLayoutSignature = .idle
+
+    public var onStop: (@MainActor () -> Void)? {
+        get { viewModel.onStop }
+        set { viewModel.onStop = newValue }
+    }
+
+    public var onCancel: (@MainActor () -> Void)? {
+        get { viewModel.onCancel }
+        set { viewModel.onCancel = newValue }
+    }
 
     public override var canBecomeKey: Bool { false }
     public override var canBecomeMain: Bool { false }
@@ -171,9 +272,9 @@ public final class OverlayPanel: NSPanel {
         backing backingStoreType: NSWindow.BackingStoreType,
         defer flag: Bool
     ) {
-        self.hostingView = NSHostingView(
-            rootView: OverlayCapsuleView(state: .idle, language: AppSettings.defaultLanguage)
-        )
+        let model = OverlayViewModel()
+        self.viewModel = model
+        self.hostingView = NonActivatingHostingView(rootView: OverlayCapsuleView(model: model))
         super.init(
             contentRect: contentRect,
             styleMask: style,
@@ -199,7 +300,7 @@ public final class OverlayPanel: NSPanel {
 
     public static func makePanel() -> OverlayPanel {
         let panel = OverlayPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 180, height: minHeight),
+            contentRect: NSRect(x: 0, y: 0, width: 220, height: minHeight),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -213,7 +314,7 @@ public final class OverlayPanel: NSPanel {
             .ignoresCycle,
         ]
         panel.hidesOnDeactivate = false
-        panel.ignoresMouseEvents = true
+        panel.ignoresMouseEvents = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -223,34 +324,51 @@ public final class OverlayPanel: NSPanel {
         return panel
     }
 
-    public func update(state: DictationState, language: String) {
-        hostingView.rootView = OverlayCapsuleView(state: state, language: language)
+    public func update(state: DictationState, language: String, shortcutHint: String = "") {
+        viewModel.state = state
+        viewModel.language = language
+        viewModel.shortcutHint = shortcutHint
+
+        let signature = OverlayLayoutSignature(
+            state: state,
+            language: language,
+            shortcutHint: shortcutHint
+        )
 
         if state == .idle {
+            lastLayoutSignature = .idle
             orderOut(nil)
             return
         }
 
-        hostingView.invalidateIntrinsicContentSize()
-        hostingView.layoutSubtreeIfNeeded()
-        let fitting = hostingView.fittingSize
-        let width = min(Self.maxWidth, max(Self.minWidth, ceil(fitting.width)))
-        let height = max(Self.minHeight, ceil(fitting.height))
-        let size = NSSize(width: width, height: height)
+        ignoresMouseEvents = !state.isActiveSession
 
-        let screen = Self.screenContainingMouse()
-        let frame: NSRect
-        if let visibleFrame = screen?.visibleFrame {
-            let x = round(visibleFrame.midX - size.width / 2)
-            let y = round(visibleFrame.minY + Self.bottomMargin)
-            frame = NSRect(origin: NSPoint(x: x, y: y), size: size)
-        } else {
-            frame = NSRect(origin: self.frame.origin, size: size)
+        let needsResize = !isVisible || signature != lastLayoutSignature
+        lastLayoutSignature = signature
+
+        if needsResize {
+            hostingView.invalidateIntrinsicContentSize()
+            hostingView.layoutSubtreeIfNeeded()
+            let fitting = hostingView.fittingSize
+            let width = min(Self.maxWidth, max(Self.minWidth, ceil(fitting.width)))
+            let height = max(Self.minHeight, ceil(fitting.height))
+            let size = NSSize(width: width, height: height)
+
+            let screen = Self.screenContainingMouse()
+            let frame: NSRect
+            if let visibleFrame = screen?.visibleFrame {
+                let x = round(visibleFrame.midX - size.width / 2)
+                let y = round(visibleFrame.minY + Self.bottomMargin)
+                frame = NSRect(origin: NSPoint(x: x, y: y), size: size)
+            } else {
+                frame = NSRect(origin: self.frame.origin, size: size)
+            }
+
+            if self.frame != frame {
+                setFrame(frame, display: true)
+            }
         }
 
-        if self.frame != frame {
-            setFrame(frame, display: true)
-        }
         if !isVisible {
             orderFrontRegardless()
         }

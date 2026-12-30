@@ -1,5 +1,6 @@
 import ApplicationServices
 import Carbon.HIToolbox
+import Foundation
 import IOKit.hidsystem
 import Testing
 @testable import YapMac
@@ -99,10 +100,14 @@ struct ModifierKeyTrackerTests {
     @Test
     @MainActor
     func tapDisabledReconcilesHoldReleasedWhileDisabled() {
-        @MainActor
-        final class FlagsBox {
-            var value: CGEventFlags
-            init(_ value: CGEventFlags) { self.value = value }
+        final class FlagsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: CGEventFlags
+            init(_ value: CGEventFlags) { self.storage = value }
+            var value: CGEventFlags {
+                get { lock.withLock { storage } }
+                set { lock.withLock { storage = newValue } }
+            }
         }
 
         let rightAlt = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | UInt64(NX_DEVICERALTKEYMASK))
@@ -132,5 +137,57 @@ struct ModifierKeyTrackerTests {
 
         #expect(monitor.handleEvent(type: .flagsChanged, keyCode: kVK_RightOption, flags: []) == false)
         #expect(actions == [.start, .stop, .start, .stop])
+    }
+
+    @Test
+    @MainActor
+    func rapidTapTimeoutsTripCircuitBreakerInsteadOfInfiniteReenable() {
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: UInt64 = 1_000_000_000
+            func get() -> UInt64 { lock.withLock { value } }
+            func advance(_ delta: UInt64) { lock.withLock { value += delta } }
+        }
+        let clock = ClockBox()
+        var disabledReasons: [String] = []
+        let monitor = HotkeyMonitor(
+            preset: .rightOption,
+            triggerMode: .hold,
+            flagsProvider: { [] },
+            clockNanoseconds: { clock.get() },
+            onTapDisabledPermanently: { disabledReasons.append($0) },
+            onAction: { _ in }
+        )
+
+        #expect(monitor.processTapEvent(type: .tapDisabledByTimeout, keyCode: 0, flags: []).shouldReenableTap == true)
+        clock.advance(100_000_000)
+        #expect(monitor.processTapEvent(type: .tapDisabledByTimeout, keyCode: 0, flags: []).shouldReenableTap == true)
+        clock.advance(100_000_000)
+        let third = monitor.processTapEvent(type: .tapDisabledByTimeout, keyCode: 0, flags: [])
+        #expect(third.shouldReenableTap == false)
+        #expect(third.trippedTimeoutBreaker == true)
+        #expect(disabledReasons.isEmpty)
+
+        #expect(monitor.handleEvent(type: .tapDisabledByTimeout, keyCode: 0, flags: []) == false)
+        #expect(disabledReasons.count == 1)
+    }
+
+    @Test
+    @MainActor
+    func processTapEventNeverInvokesOnActionSynchronously() {
+        var synchronousActionCount = 0
+        let monitor = HotkeyMonitor(
+            preset: .rightOption,
+            triggerMode: .hold,
+            flagsProvider: { [] },
+            onAction: { _ in synchronousActionCount += 1 }
+        )
+
+        let rightAlt = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | UInt64(NX_DEVICERALTKEYMASK))
+        let result = monitor.processTapEvent(type: .flagsChanged, keyCode: kVK_RightOption, flags: rightAlt)
+
+        #expect(result.action == .start)
+        #expect(result.shouldSwallow == false)
+        #expect(synchronousActionCount == 0)
     }
 }

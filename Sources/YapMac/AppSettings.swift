@@ -32,11 +32,55 @@ public enum HotkeyPreset: String, CaseIterable, Codable, Sendable {
             return .maskControl
         }
     }
+
+    public var displayName: String {
+        switch self {
+        case .rightOption:
+            return "Right Option (⌥)"
+        case .leftOption:
+            return "Left Option (⌥)"
+        case .rightCommand:
+            return "Right Command (⌘)"
+        case .control:
+            return "Control (⌃)"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .rightOption:
+            return "Right ⌥"
+        case .leftOption:
+            return "Left ⌥"
+        case .rightCommand:
+            return "Right ⌘"
+        case .control:
+            return "⌃"
+        }
+    }
 }
 
 public enum TriggerMode: String, CaseIterable, Codable, Sendable {
     case hold
     case toggle
+
+    public var displayName: String {
+        switch self {
+        case .hold:
+            return "Hold"
+        case .toggle:
+            return "Toggle"
+        }
+    }
+
+    public var actionVerb: String {
+        switch self {
+        case .hold:
+            return "Hold"
+        case .toggle:
+            return "Tap"
+        }
+    }
 }
 
 public final class AppSettings: ObservableObject {
@@ -95,6 +139,14 @@ public final class AppSettings: ObservableObject {
             ?? Self.defaultHTTPApiEnabled
         self.httpPort = (defaults.object(forKey: Keys.httpPort) as? Int)
             .map(Self.validatedPort) ?? Self.defaultHTTPPort
+    }
+
+    public var shortcutSummary: String {
+        "\(triggerMode.actionVerb) \(hotkey.displayName)"
+    }
+
+    public var compactShortcutSummary: String {
+        "\(triggerMode.actionVerb) \(hotkey.shortLabel)"
     }
 
     public static func validatedPort(_ port: Int) -> Int {

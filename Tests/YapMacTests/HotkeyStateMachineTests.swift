@@ -123,4 +123,23 @@ struct HotkeyStateMachineTests {
         #expect(toggleMachine.reconcile(isHotkeyPressed: false) == .stop)
         #expect(toggleMachine.handle(.escapePressed) == .none)
     }
+
+    @Test
+    func externallyStartedSessionCanBeCancelledByEscapeOrStoppedByHotkey() {
+        var machine = HotkeyStateMachine(preset: .rightOption, triggerMode: .hold)
+
+        #expect(machine.handle(.sessionStartedExternally) == .none)
+        #expect(machine.handle(.keyDown(keyCode: kVK_ANSI_A)) == .none)
+        #expect(machine.handle(.escapePressed) == .cancel(swallowKey: true))
+        #expect(machine.handle(.escapePressed) == .none)
+
+        #expect(machine.handle(.sessionStartedExternally) == .none)
+        #expect(machine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: true)) == .none)
+        #expect(machine.handle(.keyDown(keyCode: kVK_RightArrow)) == .none)
+        #expect(machine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: false)) == .none)
+
+        #expect(machine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: true)) == .none)
+        #expect(machine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: false)) == .stop)
+        #expect(machine.handle(.escapePressed) == .none)
+    }
 }

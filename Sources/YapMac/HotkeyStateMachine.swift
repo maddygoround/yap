@@ -4,6 +4,7 @@ public enum HotkeyInput: Equatable, Sendable {
     case modifierChanged(keyCode: Int, isPressed: Bool)
     case keyDown(keyCode: Int)
     case escapePressed
+    case sessionStartedExternally
     case sessionEndedExternally
 }
 
@@ -94,6 +95,15 @@ public struct HotkeyStateMachine: Sendable {
             case .idle, .pendingToggleStart, .suppressed:
                 return .none
             }
+
+        case .sessionStartedExternally:
+            switch state {
+            case .idle, .suppressed:
+                state = .toggleActive
+            case .holding, .pendingToggleStart, .toggleActive, .pendingToggleStop:
+                break
+            }
+            return .none
 
         case .sessionEndedExternally:
             switch state {

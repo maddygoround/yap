@@ -1,7 +1,25 @@
 import ApplicationServices
 import Carbon.HIToolbox
+import Dispatch
 import Foundation
 import IOKit.hidsystem
+
+public enum HotkeyMonitorMode: Equatable, Sendable {
+    case inactive
+    case activeTap
+    case listenOnlyTap
+
+    public var isActive: Bool {
+        self != .inactive
+    }
+}
+
+struct TapEventResult: Equatable, Sendable {
+    let action: HotkeyAction
+    let shouldSwallow: Bool
+    let shouldReenableTap: Bool
+    let trippedTimeoutBreaker: Bool
+}
 
 struct ModifierKeyTracker: Sendable {
     private struct Descriptor: Sendable {
@@ -127,184 +145,359 @@ struct ModifierKeyTracker: Sendable {
     }
 }
 
-private final class EventTapHandle: @unchecked Sendable {
+private final class HotkeyTapCore: @unchecked Sendable {
+    private static let timeoutWindowNanoseconds: UInt64 = 2_000_000_000
+    private static let timeoutBreakerThreshold = 3
+
     private let lock = NSLock()
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private var modifierTracker = ModifierKeyTracker()
+    private var stateMachine: HotkeyStateMachine
+    private var timeoutTimestamps: [UInt64] = []
+    private let flagsProvider: @Sendable () -> CGEventFlags
+    private let clockNanoseconds: @Sendable () -> UInt64
 
-    var isInstalled: Bool {
-        lock.withLock { eventTap != nil }
+    init(
+        preset: HotkeyPreset,
+        triggerMode: TriggerMode,
+        flagsProvider: @escaping @Sendable () -> CGEventFlags,
+        clockNanoseconds: @escaping @Sendable () -> UInt64
+    ) {
+        self.stateMachine = HotkeyStateMachine(preset: preset, triggerMode: triggerMode)
+        self.flagsProvider = flagsProvider
+        self.clockNanoseconds = clockNanoseconds
     }
 
-    func install(eventTap: CFMachPort, runLoopSource: CFRunLoopSource) {
+    func updateConfiguration(preset: HotkeyPreset, triggerMode: TriggerMode) {
         lock.withLock {
-            self.eventTap = eventTap
-            self.runLoopSource = runLoopSource
-        }
-        CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
-        CGEvent.tapEnable(tap: eventTap, enable: true)
-    }
-
-    func reenable() {
-        let tap = lock.withLock { eventTap }
-        if let tap {
-            CGEvent.tapEnable(tap: tap, enable: true)
+            modifierTracker.reset()
+            stateMachine.updateConfiguration(preset: preset, triggerMode: triggerMode)
+            timeoutTimestamps.removeAll()
         }
     }
 
-    func invalidate() {
-        let resources: (CFMachPort?, CFRunLoopSource?) = lock.withLock {
-            let current = (eventTap, runLoopSource)
-            eventTap = nil
-            runLoopSource = nil
-            return current
+    func reset() {
+        lock.withLock {
+            modifierTracker.reset()
+            stateMachine.reset()
+            timeoutTimestamps.removeAll()
         }
+    }
 
-        if let tap = resources.0 {
-            CGEvent.tapEnable(tap: tap, enable: false)
+    func notifySessionStartedExternally() {
+        lock.withLock {
+            _ = stateMachine.handle(.sessionStartedExternally)
         }
-        if let source = resources.1 {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+    }
+
+    func notifySessionEndedExternally() {
+        lock.withLock {
+            _ = stateMachine.handle(.sessionEndedExternally)
         }
-        if let tap = resources.0 {
-            CFMachPortInvalidate(tap)
+    }
+
+    func processTapEvent(type: CGEventType, keyCode: Int, flags: CGEventFlags) -> TapEventResult {
+        switch type {
+        case .tapDisabledByTimeout:
+            let now = clockNanoseconds()
+            let currentFlags = flagsProvider()
+            return lock.withLock {
+                let cutoff = now > Self.timeoutWindowNanoseconds ? now - Self.timeoutWindowNanoseconds : 0
+                timeoutTimestamps.removeAll { $0 < cutoff }
+                timeoutTimestamps.append(now)
+
+                if timeoutTimestamps.count >= Self.timeoutBreakerThreshold {
+                    modifierTracker.reset()
+                    let action = stateMachine.reconcile(isHotkeyPressed: false)
+                    return TapEventResult(
+                        action: action,
+                        shouldSwallow: false,
+                        shouldReenableTap: false,
+                        trippedTimeoutBreaker: true
+                    )
+                }
+
+                modifierTracker.reconcile(with: currentFlags)
+                let isHotkeyPressed = ModifierKeyTracker.isKeyPressed(
+                    keyCode: stateMachine.preset.keyCode,
+                    in: currentFlags
+                )
+                let action = stateMachine.reconcile(isHotkeyPressed: isHotkeyPressed)
+                return TapEventResult(
+                    action: action,
+                    shouldSwallow: false,
+                    shouldReenableTap: true,
+                    trippedTimeoutBreaker: false
+                )
+            }
+
+        case .tapDisabledByUserInput:
+            let currentFlags = flagsProvider()
+            return lock.withLock {
+                modifierTracker.reconcile(with: currentFlags)
+                let isHotkeyPressed = ModifierKeyTracker.isKeyPressed(
+                    keyCode: stateMachine.preset.keyCode,
+                    in: currentFlags
+                )
+                let action = stateMachine.reconcile(isHotkeyPressed: isHotkeyPressed)
+                return TapEventResult(
+                    action: action,
+                    shouldSwallow: false,
+                    shouldReenableTap: true,
+                    trippedTimeoutBreaker: false
+                )
+            }
+
+        case .flagsChanged:
+            return lock.withLock {
+                guard let isPressed = modifierTracker.handleFlagsChanged(keyCode: keyCode, flags: flags) else {
+                    return TapEventResult(
+                        action: .none,
+                        shouldSwallow: false,
+                        shouldReenableTap: false,
+                        trippedTimeoutBreaker: false
+                    )
+                }
+                let action = stateMachine.handle(.modifierChanged(keyCode: keyCode, isPressed: isPressed))
+                return TapEventResult(
+                    action: action,
+                    shouldSwallow: false,
+                    shouldReenableTap: false,
+                    trippedTimeoutBreaker: false
+                )
+            }
+
+        case .keyDown:
+            return lock.withLock {
+                let input: HotkeyInput = keyCode == kVK_Escape ? .escapePressed : .keyDown(keyCode: keyCode)
+                let action = stateMachine.handle(input)
+                let shouldSwallow: Bool
+                if case .cancel(swallowKey: true) = action {
+                    shouldSwallow = true
+                } else {
+                    shouldSwallow = false
+                }
+                return TapEventResult(
+                    action: action,
+                    shouldSwallow: shouldSwallow,
+                    shouldReenableTap: false,
+                    trippedTimeoutBreaker: false
+                )
+            }
+
+        default:
+            return TapEventResult(
+                action: .none,
+                shouldSwallow: false,
+                shouldReenableTap: false,
+                trippedTimeoutBreaker: false
+            )
         }
     }
 }
 
-@MainActor
-public final class HotkeyMonitor {
-    public typealias ActionHandler = @MainActor (HotkeyAction) -> Void
+private final class TapCallbackContext: @unchecked Sendable {
+    let core: HotkeyTapCore
+    let runner: EventTapRunner
+    let dispatchAction: @Sendable (HotkeyAction) -> Void
+    let notifyTimeoutBreaker: @Sendable (String) -> Void
+    private let lock = NSLock()
+    private var tapPort: CFMachPort?
+    private var tapRunLoop: CFRunLoop?
 
-    private let tapHandle = EventTapHandle()
-    private var modifierTracker = ModifierKeyTracker()
-    private var stateMachine: HotkeyStateMachine
-    private var flagsProvider: @MainActor () -> CGEventFlags = {
-        CGEventSource.flagsState(.combinedSessionState)
-    }
-    private let onAction: ActionHandler
-
-    public init(
-        preset: HotkeyPreset,
-        triggerMode: TriggerMode,
-        onAction: @escaping ActionHandler
+    init(
+        core: HotkeyTapCore,
+        runner: EventTapRunner,
+        dispatchAction: @escaping @Sendable (HotkeyAction) -> Void,
+        notifyTimeoutBreaker: @escaping @Sendable (String) -> Void
     ) {
-        self.stateMachine = HotkeyStateMachine(preset: preset, triggerMode: triggerMode)
-        self.onAction = onAction
+        self.core = core
+        self.runner = runner
+        self.dispatchAction = dispatchAction
+        self.notifyTimeoutBreaker = notifyTimeoutBreaker
     }
 
-    convenience init(
-        preset: HotkeyPreset,
-        triggerMode: TriggerMode,
-        flagsProvider: @escaping @MainActor () -> CGEventFlags,
-        onAction: @escaping ActionHandler
-    ) {
-        self.init(preset: preset, triggerMode: triggerMode, onAction: onAction)
-        self.flagsProvider = flagsProvider
+    func attach(tapPort: CFMachPort, runLoop: CFRunLoop) {
+        lock.withLock {
+            self.tapPort = tapPort
+            self.tapRunLoop = runLoop
+        }
     }
 
-    deinit {
-        tapHandle.invalidate()
+    func reenableTap() {
+        let port = lock.withLock { tapPort }
+        if let port {
+            CGEvent.tapEnable(tap: port, enable: true)
+        }
     }
 
-    public var isRunning: Bool {
-        tapHandle.isInstalled
+    func tripBreakerAndStopTap() {
+        let (port, runLoop) = lock.withLock { (tapPort, tapRunLoop) }
+        if let port {
+            CGEvent.tapEnable(tap: port, enable: false)
+        }
+        runner.markStoppedFromCallback()
+        if let runLoop {
+            CFRunLoopStop(runLoop)
+        }
+    }
+}
+
+private final class EventTapRunner: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeMode: HotkeyMonitorMode = .inactive
+    private var runLoop: CFRunLoop?
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var stopping = false
+
+    var mode: HotkeyMonitorMode {
+        lock.withLock { activeMode }
     }
 
-    public func start() -> Bool {
-        if tapHandle.isInstalled {
-            return true
+    var isInstalled: Bool {
+        lock.withLock { activeMode.isActive }
+    }
+
+    func start(
+        core: HotkeyTapCore,
+        dispatchAction: @escaping @Sendable (HotkeyAction) -> Void,
+        notifyTimeoutBreaker: @escaping @Sendable (String) -> Void
+    ) -> HotkeyMonitorMode {
+        let currentMode = lock.withLock { activeMode }
+        if currentMode.isActive {
+            return currentMode
         }
 
-        let mask =
-            (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
-            | (CGEventMask(1) << CGEventType.keyDown.rawValue)
+        final class StartResultBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: HotkeyMonitorMode = .inactive
+            func set(_ mode: HotkeyMonitorMode) { lock.withLock { value = mode } }
+            func get() -> HotkeyMonitorMode { lock.withLock { value } }
+        }
 
-        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+        let ready = DispatchSemaphore(value: 0)
+        let startedMode = StartResultBox()
 
-        guard
-            let eventTap = CGEvent.tapCreate(
+        let thread = Thread { [self] in
+            let context = TapCallbackContext(
+                core: core,
+                runner: self,
+                dispatchAction: dispatchAction,
+                notifyTimeoutBreaker: notifyTimeoutBreaker
+            )
+            let userInfo = Unmanaged.passRetained(context).toOpaque()
+            defer {
+                Unmanaged<TapCallbackContext>.fromOpaque(userInfo).release()
+            }
+
+            let mask =
+                (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+                | (CGEventMask(1) << CGEventType.keyDown.rawValue)
+
+            let created: (CFMachPort, HotkeyMonitorMode)?
+            if let defaultTap = CGEvent.tapCreate(
                 tap: .cgSessionEventTap,
                 place: .headInsertEventTap,
                 options: .defaultTap,
                 eventsOfInterest: mask,
                 callback: Self.eventTapCallback,
                 userInfo: userInfo
-            )
-        else {
-            return false
-        }
-
-        guard let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0) else {
-            CFMachPortInvalidate(eventTap)
-            return false
-        }
-
-        tapHandle.install(eventTap: eventTap, runLoopSource: runLoopSource)
-        return true
-    }
-
-    public func stop() {
-        tapHandle.invalidate()
-        modifierTracker.reset()
-        stateMachine.reset()
-    }
-
-    public func updateConfiguration(preset: HotkeyPreset, triggerMode: TriggerMode) {
-        modifierTracker.reset()
-        stateMachine.updateConfiguration(preset: preset, triggerMode: triggerMode)
-    }
-
-    public func notifySessionEndedExternally() {
-        _ = stateMachine.handle(.sessionEndedExternally)
-    }
-
-    public func dispatch(_ action: HotkeyAction, to controller: DictationController) {
-        controller.handle(action)
-        if action == .start && !controller.state.isActiveSession {
-            notifySessionEndedExternally()
-        }
-    }
-
-    func handleEvent(type: CGEventType, keyCode: Int, flags: CGEventFlags) -> Bool {
-        switch type {
-        case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            tapHandle.reenable()
-            let currentFlags = flagsProvider()
-            modifierTracker.reconcile(with: currentFlags)
-            let isHotkeyPressed = ModifierKeyTracker.isKeyPressed(
-                keyCode: stateMachine.preset.keyCode,
-                in: currentFlags
-            )
-            let action = stateMachine.reconcile(isHotkeyPressed: isHotkeyPressed)
-            if action != .none {
-                onAction(action)
+            ) {
+                created = (defaultTap, .activeTap)
+            } else if CGPreflightListenEventAccess(),
+                      let listenTap = CGEvent.tapCreate(
+                          tap: .cgSessionEventTap,
+                          place: .headInsertEventTap,
+                          options: .listenOnly,
+                          eventsOfInterest: mask,
+                          callback: Self.eventTapCallback,
+                          userInfo: userInfo
+                      )
+            {
+                created = (listenTap, .listenOnlyTap)
+            } else {
+                created = nil
             }
-            return false
 
-        case .flagsChanged:
-            guard let isPressed = modifierTracker.handleFlagsChanged(keyCode: keyCode, flags: flags) else {
-                return false
+            guard let (tap, mode) = created,
+                  let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0),
+                  let currentRunLoop = CFRunLoopGetCurrent()
+            else {
+                if let (tap, _) = created {
+                    CFMachPortInvalidate(tap)
+                }
+                ready.signal()
+                return
             }
-            let action = stateMachine.handle(.modifierChanged(keyCode: keyCode, isPressed: isPressed))
-            if action != .none {
-                onAction(action)
-            }
-            return false
 
-        case .keyDown:
-            let input: HotkeyInput = keyCode == kVK_Escape ? .escapePressed : .keyDown(keyCode: keyCode)
-            let action = stateMachine.handle(input)
-            if action != .none {
-                onAction(action)
-            }
-            if case .cancel(swallowKey: true) = action {
+            let shouldRun = self.lock.withLock { () -> Bool in
+                guard !self.stopping else { return false }
+                self.eventTap = tap
+                self.runLoopSource = source
+                self.runLoop = currentRunLoop
+                self.activeMode = mode
                 return true
             }
-            return false
 
-        default:
-            return false
+            guard shouldRun else {
+                CFMachPortInvalidate(tap)
+                ready.signal()
+                return
+            }
+
+            context.attach(tapPort: tap, runLoop: currentRunLoop)
+            CFRunLoopAddSource(currentRunLoop, source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+
+            startedMode.set(mode)
+            ready.signal()
+
+            CFRunLoopRun()
+
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFRunLoopRemoveSource(currentRunLoop, source, .commonModes)
+            CFMachPortInvalidate(tap)
+
+            self.lock.withLock {
+                if self.eventTap === tap {
+                    self.eventTap = nil
+                    self.runLoopSource = nil
+                    self.runLoop = nil
+                    self.activeMode = .inactive
+                }
+                self.stopping = false
+            }
+        }
+
+        thread.name = "yap.hotkey.event-tap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        _ = ready.wait(timeout: .now() + .seconds(2))
+
+        return startedMode.get()
+    }
+
+    func markStoppedFromCallback() {
+        lock.withLock {
+            activeMode = .inactive
+        }
+    }
+
+    func stop() {
+        let resources: (CFMachPort?, CFRunLoop?) = lock.withLock {
+            stopping = true
+            let current = (eventTap, runLoop)
+            activeMode = .inactive
+            return current
+        }
+
+        if let tap = resources.0 {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let runLoop = resources.1 {
+            CFRunLoopStop(runLoop)
+        } else {
+            lock.withLock { stopping = false }
         }
     }
 
@@ -312,6 +505,8 @@ public final class HotkeyMonitor {
         guard let userInfo else {
             return Unmanaged.passUnretained(event)
         }
+
+        let context = Unmanaged<TapCallbackContext>.fromOpaque(userInfo).takeUnretainedValue()
         let keyCode: Int
         let flags: CGEventFlags
         if type == .flagsChanged || type == .keyDown {
@@ -321,10 +516,143 @@ public final class HotkeyMonitor {
             keyCode = 0
             flags = []
         }
-        let monitor = Unmanaged<HotkeyMonitor>.fromOpaque(userInfo).takeUnretainedValue()
-        let shouldSwallow = MainActor.assumeIsolated {
-            monitor.handleEvent(type: type, keyCode: keyCode, flags: flags)
+
+        let result = context.core.processTapEvent(type: type, keyCode: keyCode, flags: flags)
+
+        if result.shouldReenableTap {
+            context.reenableTap()
+        } else if result.trippedTimeoutBreaker {
+            context.tripBreakerAndStopTap()
+            context.notifyTimeoutBreaker(
+                "Hotkey listener paused after repeated macOS event-tap timeouts. Re-open Yap to retry."
+            )
         }
-        return shouldSwallow ? nil : Unmanaged.passUnretained(event)
+
+        if result.action != .none {
+            context.dispatchAction(result.action)
+        }
+
+        return result.shouldSwallow ? nil : Unmanaged.passUnretained(event)
+    }
+}
+
+@MainActor
+public final class HotkeyMonitor {
+    public typealias ActionHandler = @MainActor (HotkeyAction) -> Void
+    public typealias DisabledHandler = @MainActor (String) -> Void
+
+    private let runner = EventTapRunner()
+    private let core: HotkeyTapCore
+    private let onAction: ActionHandler
+    private let onTapDisabledPermanently: DisabledHandler?
+
+    public init(
+        preset: HotkeyPreset,
+        triggerMode: TriggerMode,
+        onTapDisabledPermanently: DisabledHandler? = nil,
+        onAction: @escaping ActionHandler
+    ) {
+        self.core = HotkeyTapCore(
+            preset: preset,
+            triggerMode: triggerMode,
+            flagsProvider: { CGEventSource.flagsState(.combinedSessionState) },
+            clockNanoseconds: { DispatchTime.now().uptimeNanoseconds }
+        )
+        self.onTapDisabledPermanently = onTapDisabledPermanently
+        self.onAction = onAction
+    }
+
+    init(
+        preset: HotkeyPreset,
+        triggerMode: TriggerMode,
+        flagsProvider: @escaping @Sendable () -> CGEventFlags,
+        clockNanoseconds: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        onTapDisabledPermanently: DisabledHandler? = nil,
+        onAction: @escaping ActionHandler
+    ) {
+        self.core = HotkeyTapCore(
+            preset: preset,
+            triggerMode: triggerMode,
+            flagsProvider: flagsProvider,
+            clockNanoseconds: clockNanoseconds
+        )
+        self.onTapDisabledPermanently = onTapDisabledPermanently
+        self.onAction = onAction
+    }
+
+    deinit {
+        runner.stop()
+    }
+
+    public var isRunning: Bool {
+        runner.isInstalled
+    }
+
+    public var mode: HotkeyMonitorMode {
+        runner.mode
+    }
+
+    @discardableResult
+    public func start() -> Bool {
+        let mode = runner.start(
+            core: core,
+            dispatchAction: { [weak self] action in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.onAction(action)
+                    }
+                }
+            },
+            notifyTimeoutBreaker: { [weak self] reason in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.onTapDisabledPermanently?(reason)
+                    }
+                }
+            }
+        )
+        return mode.isActive
+    }
+
+    public func stop() {
+        runner.stop()
+        core.reset()
+    }
+
+    public func updateConfiguration(preset: HotkeyPreset, triggerMode: TriggerMode) {
+        core.updateConfiguration(preset: preset, triggerMode: triggerMode)
+    }
+
+    public func notifySessionStartedExternally() {
+        core.notifySessionStartedExternally()
+    }
+
+    public func notifySessionEndedExternally() {
+        core.notifySessionEndedExternally()
+    }
+
+    public func dispatch(_ action: HotkeyAction, to controller: DictationController) {
+        controller.handle(action)
+        if action == .start && !controller.state.isActiveSession {
+            notifySessionEndedExternally()
+        }
+    }
+
+    func processTapEvent(type: CGEventType, keyCode: Int, flags: CGEventFlags) -> TapEventResult {
+        core.processTapEvent(type: type, keyCode: keyCode, flags: flags)
+    }
+
+    func handleEvent(type: CGEventType, keyCode: Int, flags: CGEventFlags) -> Bool {
+        let result = core.processTapEvent(type: type, keyCode: keyCode, flags: flags)
+        if result.trippedTimeoutBreaker {
+            runner.stop()
+            onTapDisabledPermanently?(
+                "Hotkey listener paused after repeated macOS event-tap timeouts. Re-open Yap to retry."
+            )
+        }
+        if result.action != .none {
+            onAction(result.action)
+        }
+        return result.shouldSwallow
     }
 }
