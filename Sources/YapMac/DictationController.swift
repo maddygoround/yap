@@ -61,6 +61,7 @@ private final class ActiveDictationSession: @unchecked Sendable {
         queue.async { [self] in
             guard !isCancelled() else { return }
             let events = engine.push(pcm16kMono: samples)
+            guard !events.isEmpty else { return }
             let snapshot = applyOnQueue(events)
             guard !isCancelled() else { return }
             onSnapshot(snapshot.committedText, snapshot.partialText, level)

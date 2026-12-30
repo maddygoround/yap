@@ -143,4 +143,25 @@ struct VoiceAnalyzerTests {
         #expect(frame.pitchConfidence < 0.35)
         #expect(frame.level.isFinite && frame.pitchHz.isFinite && frame.normalizedPitch.isFinite)
     }
+
+    @Test
+    func sustainedContinuousSpeechDoesNotDriftNoiseFloorAndStallVisualizer() {
+        let analyzer = VoiceAnalyzer()
+        // Prime with quiet room (-72 dB)
+        let quietRoom = makeDeterministicNoise(amplitude: 0.0004, sampleCount: 640)
+        _ = analyzer.analyze(samples: quietRoom)
+
+        // Simulate 12 seconds of continuous talking at ~-36 dB without pauses
+        let speechChunk = makeVoicedWave(frequencyHz: 120, amplitude: 0.032, sampleCount: 320)
+        var lastLevel: Float = 0
+        for _ in 0..<600 {
+            lastLevel = analyzer.analyze(samples: speechChunk).latestFrame.level
+        }
+        // Even after 12 seconds of uninterrupted speech, softer syllables (-44 dB) must stay responsive
+        let softerSyllable = makeVoicedWave(frequencyHz: 120, amplitude: 0.012, sampleCount: 320)
+        let softerLevel = analyzer.analyze(samples: softerSyllable).latestFrame.level
+
+        #expect(lastLevel > 0.80)
+        #expect(softerLevel > 0.50)
+    }
 }

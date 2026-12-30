@@ -483,4 +483,42 @@ struct DictationControllerTests {
         #expect(receivedTelemetry.count == countAfterCancel)
         _ = pushStarted
     }
+
+    @Test @MainActor
+    func emptyEnginePushEventsDoNotChurnDictationStateWhileStreamingAudioTelemetry() async {
+        let audio = FakeAudioCapture()
+        let inserter = FakeTextInserter()
+        let session = FakeDictationSession(onPush: { _, _ in [] })
+
+        var stateChanges = 0
+        var telemetryCount = 0
+        let controller = DictationController(
+            permissions: FakePermissions(currentStatus: PermissionStatus(microphoneGranted: true, accessibilityGranted: true)),
+            audioCapture: audio,
+            textInserter: inserter,
+            sessionFactory: { session },
+            transientResetDelayNanoseconds: 10_000_000
+        )
+        controller.onStateChange = { _ in stateChanges += 1 }
+        controller.onAudioTelemetry = { _ in telemetryCount += 1 }
+
+        controller.handle(.start)
+        #expect(stateChanges == 1)
+
+        // Stream 20 rapid 10ms audio packets with varying RMS but zero transcript events
+        for i in 1...20 {
+            let amp = Float(i) * 0.004
+            audio.emit(samples: [Float](repeating: amp, count: 170), level: amp)
+        }
+
+        let gotAllTelemetry = await waitUntil {
+            telemetryCount == 20 && session.pushedChunks.count == 20
+        }
+        #expect(gotAllTelemetry)
+        // Give any spurious main-queue snapshot dispatches time to land
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        #expect(stateChanges == 1)
+
+        controller.handle(.cancel(swallowKey: true))
+    }
 }

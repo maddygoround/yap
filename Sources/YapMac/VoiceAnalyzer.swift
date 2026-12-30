@@ -71,6 +71,9 @@ public final class VoiceAnalyzer: @unchecked Sendable {
     private var voiceCenterLogHz: Float = log2(130.0)
     private var voicedObservationCount: Int = 0
     private var lastVoicedNormalizedPitch: Float = 0.5
+    private var lastPitchHz: Float = 0
+    private var lastPitchConfidence: Float = 0
+    private var samplesSincePitchEstimate: Int = analysisWindowSize
 
     public init(
         sampleRate: Double = defaultSampleRate,
@@ -91,6 +94,9 @@ public final class VoiceAnalyzer: @unchecked Sendable {
             voiceCenterLogHz = log2(130.0)
             voicedObservationCount = 0
             lastVoicedNormalizedPitch = 0.5
+            lastPitchHz = 0
+            lastPitchConfidence = 0
+            samplesSincePitchEstimate = Self.analysisWindowSize
         }
     }
 
@@ -159,13 +165,22 @@ public final class VoiceAnalyzer: @unchecked Sendable {
                 let rawEnergy = updateAdaptiveEnergy(rms: rms, dt: duration)
                 let level = Self.applySyllableContrast(rawEnergy, contrast: syllableContrast)
 
+                samplesSincePitchEstimate += slice.count
+
                 let pitchHz: Float
                 let confidence: Float
                 if rawEnergy > 0.08, validSampleCount >= Self.analysisWindowSize {
-                    let estimate = Self.estimatePitchYIN(window: historyWindow, sampleRate: sampleRate)
-                    pitchHz = estimate.pitchHz
-                    confidence = estimate.confidence
+                    if samplesSincePitchEstimate >= Self.subFrameSampleCount {
+                        samplesSincePitchEstimate = 0
+                        let estimate = Self.estimatePitchYIN(window: historyWindow, sampleRate: sampleRate)
+                        lastPitchHz = estimate.pitchHz
+                        lastPitchConfidence = estimate.confidence
+                    }
+                    pitchHz = lastPitchHz
+                    confidence = lastPitchConfidence
                 } else {
+                    lastPitchHz = 0
+                    lastPitchConfidence = 0
                     pitchHz = 0
                     confidence = 0
                 }
@@ -216,9 +231,8 @@ public final class VoiceAnalyzer: @unchecked Sendable {
         if db < noiseFloorDB + 3.0 {
             let alpha = Float(1.0 - exp(-safeDt / 0.30))
             noiseFloorDB += (db - noiseFloorDB) * alpha
-        } else {
-            let tau: Double = db < noiseFloorDB + 10.0 ? 6.0 : 14.0
-            let alpha = Float(1.0 - exp(-safeDt / tau))
+        } else if db < noiseFloorDB + 7.0 {
+            let alpha = Float(1.0 - exp(-safeDt / 6.0))
             noiseFloorDB += (db - noiseFloorDB) * alpha
         }
         noiseFloorDB = min(max(noiseFloorDB, Self.minFloorDB), Self.maxFloorDB)
@@ -307,17 +321,17 @@ public final class VoiceAnalyzer: @unchecked Sendable {
 
         let tauLimit = maxLag + 1
         var cmndf = [Float](repeating: 1.0, count: tauLimit + 1)
-        var runningSum: Double = 0
+        var runningSum: Float = 0
 
         for tau in 1...tauLimit {
-            var diff: Double = 0
+            var diff: Float = 0
             for j in 0..<integrationLength {
-                let delta = Double(centered[j] - centered[j + tau])
+                let delta = centered[j] - centered[j + tau]
                 diff += delta * delta
             }
             runningSum += diff
             if runningSum > 0 {
-                cmndf[tau] = Float(diff * Double(tau) / runningSum)
+                cmndf[tau] = (diff * Float(tau)) / runningSum
             } else {
                 cmndf[tau] = 1.0
             }
