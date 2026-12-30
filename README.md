@@ -2,26 +2,42 @@
   <img alt="yap." src="Resources/yap-logo.svg" width="64" height="64">
 </p>
 
-Yap is a local dictation app for macOS.
+**A free, open source macOS dictation app that works completely offline.**
 
-Hold a shortcut (Right Option by default, or any key you want), speak, and let go. While you talk, a small monochrome waveform appears on screen without stealing focus from whatever window you're in. When you stop, Yap pastes the text at your cursor and restores whatever was in your clipboard before. Press `Esc` anytime to cancel.
+Yap is a small, private speech-to-text app for Mac. Press a shortcut, talk, and your words appear in whatever text field you are in. Everything happens on your own Mac without sending audio or data to the cloud.
 
-Download it at [mrthd.me/yap](https://mrthd.me/yap).
+## Why Yap?
 
-## Commitments
+Most dictation tools ask for an account, a monthly subscription, or permission to send your voice to a remote server. Yap is built around a simpler promise:
 
-Yap is open source under the MIT license. You can read every file in this repo or build the app yourself.
+- **Free and open source:** MIT licensed, so you can read every line, modify it for yourself, or build it from source.
+- **Private:** Your voice and transcripts stay on your Mac. No accounts, no cloud servers, and nobody training models on what you say.
+- **No tracking:** `Yap.app` never connects to the internet. We don't collect analytics, crash logs, usage stats, or even count downloads.
+- **Simple:** One app, one job. Turn what you say into text at your cursor and stay out of the way.
 
-Everything runs on your Mac. Your audio and transcripts stay on your machine, there are no accounts, and nothing is sent to a server.
+## How it works
 
-`Yap.app` never connects to the internet. We don't collect analytics, usage stats, crash reports, or download tracking.
+1. Press your shortcut (Right Option by default, or any key you set in Settings, in Hold or Toggle mode).
+2. Speak while a small monochrome waveform floats on screen without stealing focus from your window.
+3. Let go (or press `Esc` anytime to cancel).
+4. Yap pastes the text right at your cursor and puts your previous clipboard back.
 
-## Speech model
+The whole pipeline runs locally on your Mac:
 
-Yap uses [tinyasr](https://github.com/dkaraush/tinyasr), which combines Silero VAD with a quantized CTC speech recognition model.
+- Silence is filtered with [Silero VAD](https://github.com/snakers4/silero-vad).
+- Speech recognition runs on [tinyasr](https://github.com/dkaraush/tinyasr), a lightweight quantized CTC model.
+- Four languages (English, Spanish, Italian, and Portuguese) ship inside the 36 MB download, so Yap works offline from the first launch without downloading extra models.
+- Built natively for macOS 15+ (Apple Silicon), asking only for Microphone and Accessibility permissions.
 
-The 4-language pack (English, Spanish, Italian, and Portuguese) is bundled inside the 36 MB download, so it works offline right after you install it without downloading extra model files.
+## Download
+
+Download the latest macOS release at [mrthd.me/yap](https://mrthd.me/yap).
+
+## Acknowledgments
+
+- [tinyasr](https://github.com/dkaraush/tinyasr) for fast, tiny, multilingual on-device speech recognition
+- [Silero VAD](https://github.com/snakers4/silero-vad) for lightweight voice activity detection
 
 ## License
 
-MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+MIT License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
