@@ -185,7 +185,7 @@ func renderBackgroundPNG(scale: Int, archLabel: String) throws -> Data {
         .foregroundColor: NSColor(calibratedRed: 0.50, green: 0.53, blue: 0.58, alpha: 1.0),
     ]
     let footerText = NSAttributedString(
-        string: "100% offline · 4 languages · \(archLabel)",
+        string: "100% offline · English · \(archLabel)",
         attributes: footerAttrs
     )
     let footerSize = footerText.size()
