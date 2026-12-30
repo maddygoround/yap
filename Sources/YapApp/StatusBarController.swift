@@ -37,14 +37,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         button.toolTip = "yap — \(appDelegate.settings.shortcutSummary)"
 
         badgeView.wantsLayer = true
-        badgeView.layer?.cornerRadius = 3
+        badgeView.layer?.cornerRadius = 2.75
         badgeView.translatesAutoresizingMaskIntoConstraints = false
         badgeView.isHidden = true
         button.addSubview(badgeView)
 
         NSLayoutConstraint.activate([
-            badgeView.widthAnchor.constraint(equalToConstant: 6),
-            badgeView.heightAnchor.constraint(equalToConstant: 6),
+            badgeView.widthAnchor.constraint(equalToConstant: 5.5),
+            badgeView.heightAnchor.constraint(equalToConstant: 5.5),
             badgeView.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -2),
             badgeView.bottomAnchor.constraint(equalTo: button.bottomAnchor, constant: -3),
         ])
@@ -73,30 +73,36 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func updateBadge() {
-        let color: NSColor?
+        let isActiveSession: Bool
         switch appDelegate.dictationState {
         case .listening, .finalizing:
-            color = .systemRed
+            isActiveSession = true
         case .idle, .cancelled, .error:
-            if appDelegate.modelLoadError != nil
-                || appDelegate.serverError != nil
-                || appDelegate.hotkeyDisabledReason != nil
-                || appDelegate.needsPermissionAttention
-            {
-                color = .systemOrange
-            } else if case .running = appDelegate.serverStatus {
-                color = .systemGreen
-            } else {
-                color = nil
-            }
+            isActiveSession = false
         }
 
-        if let color {
-            badgeView.layer?.backgroundColor = color.cgColor
-            badgeView.isHidden = false
-        } else {
+        let needsAttention = appDelegate.modelLoadError != nil
+            || appDelegate.hotkeyDisabledReason != nil
+            || appDelegate.needsPermissionAttention
+
+        guard let button = statusItem.button, isActiveSession || needsAttention else {
             badgeView.isHidden = true
+            return
         }
+
+        button.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let color = NSColor.labelColor.cgColor
+            if isActiveSession {
+                self.badgeView.layer?.backgroundColor = color
+                self.badgeView.layer?.borderWidth = 0
+                self.badgeView.layer?.borderColor = nil
+            } else {
+                self.badgeView.layer?.backgroundColor = NSColor.clear.cgColor
+                self.badgeView.layer?.borderWidth = 1.25
+                self.badgeView.layer?.borderColor = color
+            }
+        }
+        badgeView.isHidden = false
     }
 
     private func rebuildMenu() {
@@ -157,18 +163,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             menu.addItem(dictationItem)
         }
 
-        let apiItem = NSMenuItem(title: apiMenuTitle(), action: #selector(handleToggleAPI), keyEquivalent: "")
-        apiItem.target = self
-        apiItem.isEnabled = appDelegate.hasLoadedModels
-        if case .running = appDelegate.serverStatus {
-            apiItem.state = .on
-        }
-        menu.addItem(apiItem)
-
         menu.addItem(.separator())
 
         let openWindowItem = NSMenuItem(
-            title: "Open yap Window…",
+            title: "Open yap…",
             action: #selector(handleOpenSettings),
             keyEquivalent: ","
         )
@@ -195,23 +193,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             return message
         case .idle:
             if appDelegate.hotkeyDisabledReason != nil {
-                return "Hotkey paused — open yap"
+                return "Shortcut paused — open yap"
             }
             if appDelegate.needsPermissionAttention {
-                return "Shortcut setup needed — open yap"
+                return "Setup needed — open yap"
             }
             return "Ready · \(appDelegate.settings.language) · Offline"
-        }
-    }
-
-    private func apiMenuTitle() -> String {
-        switch appDelegate.serverStatus {
-        case .running(let port):
-            return "Local HTTP API · :\(port)"
-        case .starting:
-            return "Local HTTP API · Starting…"
-        case .stopped:
-            return appDelegate.serverError != nil ? "Local HTTP API · Error" : "Local HTTP API"
         }
     }
 
@@ -221,10 +208,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func handleCancelDictation() {
         appDelegate.cancelDictation()
-    }
-
-    @objc private func handleToggleAPI() {
-        appDelegate.toggleHTTPApi()
     }
 
     @objc private func handleOpenSettings() {

@@ -2,264 +2,462 @@ import AppKit
 import SwiftUI
 import YapMac
 
+private enum SidebarSection: Hashable {
+    case dictation
+    case permissions
+}
+
 struct SettingsView: View {
     @ObservedObject var appDelegate: AppDelegate
     @ObservedObject var settings: AppSettings
 
-    @State private var portText: String
-    @State private var portValidationError: String?
-    @State private var didCopySnippet = false
-
-    init(appDelegate: AppDelegate, settings: AppSettings) {
-        self.appDelegate = appDelegate
-        self.settings = settings
-        self._portText = State(initialValue: String(settings.httpPort))
-    }
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var selectedSection: SidebarSection = .dictation
 
     var body: some View {
-        Form {
-            Section("Dictation") {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(dictationHeadline)
-                            .font(.headline)
-                        Text("Shortcut: \(settings.shortcutSummary) · Esc cancels")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    dictationControls
-                }
+        HStack(spacing: 0) {
+            sidebar
+            hairlineVertical
+            detailPane
+        }
+        .frame(width: 580, height: 370)
+        .background(canvasBackground)
+        .onAppear {
+            appDelegate.refreshPermissions()
+        }
+    }
 
-                HStack(spacing: 8) {
-                    Text("Global Shortcut Listener")
-                    Spacer()
-                    statusPill(
-                        label: hotkeyStatusLabel,
-                        color: hotkeyStatusColor
-                    )
-                    if !appDelegate.hotkeyMonitorActive {
-                        Button("Retry") {
-                            appDelegate.retryHotkeyMonitor()
-                        }
-                        .controlSize(.small)
-                    }
-                }
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            YapLogoView(fontSize: 23)
+                .padding(.horizontal, 14)
+                .padding(.top, 18)
+                .padding(.bottom, 18)
 
-                if let disabledReason = appDelegate.hotkeyDisabledReason {
-                    errorBanner(title: "Shortcut listener paused", detail: disabledReason)
-                } else if !appDelegate.hotkeyMonitorActive {
-                    Text(hotkeyInactiveGuidance)
-                        .font(.caption)
+            VStack(spacing: 4) {
+                sidebarButton(
+                    title: "Dictation",
+                    isSelected: selectedSection == .dictation
+                ) {
+                    Text(hotkeySymbol(settings.hotkey))
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
                         .foregroundStyle(.secondary)
+                } action: {
+                    selectedSection = .dictation
+                }
+
+                sidebarButton(
+                    title: "Permissions",
+                    isSelected: selectedSection == .permissions
+                ) {
+                    statusDot(ready: !appDelegate.needsPermissionAttention && appDelegate.hotkeyDisabledReason == nil)
+                } action: {
+                    selectedSection = .permissions
                 }
             }
+            .padding(.horizontal, 10)
 
-            Section("Dictation Trigger") {
-                Picker("Trigger Key", selection: $settings.hotkey) {
+            Spacer()
+
+            HStack(spacing: 7) {
+                statusDot(ready: appDelegate.hasLoadedModels && !appDelegate.needsPermissionAttention && appDelegate.hotkeyDisabledReason == nil)
+                Text(sidebarFooterText)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 14)
+        }
+        .frame(width: 164)
+        .frame(maxHeight: .infinity)
+        .background(sidebarBackground)
+    }
+
+    @ViewBuilder
+    private var detailPane: some View {
+        switch selectedSection {
+        case .dictation:
+            dictationPane
+        case .permissions:
+            permissionsPane
+        }
+    }
+
+    private var dictationPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Dictation")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("\(settings.shortcutSummary) anywhere · Esc cancels")
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                miniDetachedOverlayPreview
+            }
+            .padding(.bottom, 18)
+
+            hairlineHorizontal
+
+            settingRow(title: "Trigger key") {
+                Picker("", selection: $settings.hotkey) {
                     ForEach(HotkeyPreset.allCases, id: \.self) { preset in
                         Text(preset.displayName).tag(preset)
                     }
                 }
-
-                Picker("Mode", selection: $settings.triggerMode) {
-                    ForEach(TriggerMode.allCases, id: \.self) { mode in
-                        Text(mode.displayName).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                Text("Hold mode: hold \(settings.hotkey.displayName) to speak, release to insert. Toggle mode: tap once to start, tap again to insert. Esc or the overlay buttons stop anytime.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 164, alignment: .trailing)
             }
 
-            Section("Language") {
-                if let modelLoadError = appDelegate.modelLoadError {
-                    errorBanner(title: "Models unavailable", detail: modelLoadError)
-                } else {
-                    Picker("Language", selection: $settings.language) {
+            hairlineHorizontal
+
+            settingRow(title: "Mode") {
+                monochromeModePicker
+            }
+
+            hairlineHorizontal
+
+            if let modelLoadError = appDelegate.modelLoadError {
+                monochromeNotice(title: "Models unavailable", detail: modelLoadError)
+                    .padding(.vertical, 12)
+            } else {
+                settingRow(title: "Language", subtitle: "Bundled offline TinyASR pack") {
+                    Picker("", selection: $settings.language) {
                         ForEach(appDelegate.supportedLanguages, id: \.self) { code in
                             Text(Self.languageLabel(code)).tag(code)
                         }
                     }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 164, alignment: .trailing)
                 }
             }
 
-            Section("Local HTTP & Streaming API") {
-                Toggle("Enable Local HTTP Service", isOn: $settings.httpApiEnabled)
-                    .disabled(!appDelegate.hasLoadedModels)
+            hairlineHorizontal
 
-                HStack {
-                    Text("Loopback Port")
-                    Spacer()
-                    TextField("18456", text: $portText)
-                        .font(.system(.body, design: .monospaced))
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 78)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit(commitPort)
-                    Button("Apply", action: commitPort)
-                        .disabled(portText.trimmingCharacters(in: .whitespaces) == String(settings.httpPort))
-                }
-
-                if let portValidationError {
-                    Text(portValidationError)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-
-                switch appDelegate.serverStatus {
-                case .starting:
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Starting on 127.0.0.1:\(settings.httpPort)…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            settingRow(title: "Shortcut listener", subtitle: listenerSubtitle) {
+                if appDelegate.hotkeyDisabledReason != nil {
+                    monochromePrimaryButton("Retry") {
+                        appDelegate.retryHotkeyMonitor()
                     }
-
-                case .running(let port):
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(Color.green)
-                                    .frame(width: 7, height: 7)
-                                Text("Listening on 127.0.0.1:\(port)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.green)
-                            }
-                            Spacer()
-                            Button(didCopySnippet ? "Copied" : "Copy") {
-                                copySnippet(port: port)
-                            }
-                            .controlSize(.small)
-                        }
-
-                        Text(snippet(port: port, language: settings.language))
-                            .font(.system(size: 11, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
-                    }
-
-                case .stopped:
-                    if let serverError = appDelegate.serverError {
-                        VStack(alignment: .leading, spacing: 6) {
-                            errorBanner(title: "Server stopped", detail: serverError)
-                            if settings.httpApiEnabled && appDelegate.hasLoadedModels {
-                                Button("Retry") {
-                                    appDelegate.retryServer()
-                                }
-                                .controlSize(.small)
-                            }
-                        }
+                } else if appDelegate.hotkeyMonitorActive {
+                    Text(listenerStatusLabel)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                } else {
+                    monochromePrimaryButton("Fix Access") {
+                        selectedSection = .permissions
                     }
                 }
             }
 
-            Section("macOS Permissions") {
-                permissionRow(
-                    title: "Microphone",
-                    granted: appDelegate.permissionStatus.microphoneGranted,
-                    canRequest: appDelegate.canRequestMicrophone,
-                    requestTitle: "Request",
-                    onRequest: appDelegate.requestMicrophonePermission,
-                    onOpenSettings: appDelegate.openMicrophoneSettings
-                )
+            Spacer()
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
 
-                permissionRow(
-                    title: "Accessibility",
-                    granted: appDelegate.permissionStatus.accessibilityGranted,
-                    canRequest: !appDelegate.permissionStatus.accessibilityGranted,
-                    requestTitle: "Grant",
-                    onRequest: appDelegate.requestAccessibilityPermission,
-                    onOpenSettings: appDelegate.openAccessibilitySettings
-                )
-
-                permissionRow(
-                    title: "Input Monitoring",
-                    granted: appDelegate.permissionStatus.inputMonitoringGranted,
-                    canRequest: !appDelegate.permissionStatus.inputMonitoringGranted,
-                    requestTitle: "Grant",
-                    onRequest: appDelegate.requestInputMonitoringPermission,
-                    onOpenSettings: appDelegate.openInputMonitoringSettings
-                )
-
-                HStack(spacing: 8) {
-                    Button("Refresh") {
-                        appDelegate.refreshPermissions()
-                    }
-                    Button("Restart yap") {
-                        appDelegate.relaunchApp()
-                    }
-                    Spacer()
-                }
-
-                Text("Grant Microphone, Accessibility, and Input Monitoring so global shortcuts and cursor paste work everywhere. If macOS still ignores shortcuts after granting permissions or rebuilding, click Restart yap.")
-                    .font(.caption)
+    private var permissionsPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Permissions")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text("Required for mic audio, global trigger key, and cursor paste.")
+                    .font(.system(size: 12, weight: .regular))
                     .foregroundStyle(.secondary)
             }
+            .padding(.bottom, 18)
+
+            hairlineHorizontal
+
+            permissionRow(
+                title: "Microphone",
+                granted: appDelegate.permissionStatus.microphoneGranted,
+                onAllow: {
+                    if appDelegate.canRequestMicrophone {
+                        appDelegate.requestMicrophonePermission()
+                    } else {
+                        appDelegate.openMicrophoneSettings()
+                    }
+                }
+            )
+
+            hairlineHorizontal
+
+            permissionRow(
+                title: "Accessibility",
+                granted: appDelegate.permissionStatus.accessibilityGranted,
+                onAllow: appDelegate.requestAccessibilityPermission
+            )
+
+            hairlineHorizontal
+
+            permissionRow(
+                title: "Input Monitoring",
+                granted: appDelegate.permissionStatus.inputMonitoringGranted,
+                onAllow: appDelegate.requestInputMonitoringPermission
+            )
+
+            hairlineHorizontal
+
+            HStack(spacing: 12) {
+                Text("Restart yap if macOS delays enabling shortcuts.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                monochromeSecondaryButton("Restart yap") {
+                    appDelegate.relaunchApp()
+                }
+            }
+            .padding(.top, 14)
+
+            Spacer()
         }
-        .formStyle(.grouped)
-        .frame(minWidth: 480, minHeight: 640)
-        .onAppear {
-            portText = String(settings.httpPort)
-            appDelegate.refreshPermissions()
+        .padding(.horizontal, 24)
+        .padding(.vertical, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var monochromeModePicker: some View {
+        HStack(spacing: 2) {
+            ForEach(TriggerMode.allCases, id: \.self) { mode in
+                let active = settings.triggerMode == mode
+                Button {
+                    settings.triggerMode = mode
+                } label: {
+                    Text(mode.displayName)
+                        .font(.system(size: 12, weight: active ? .semibold : .regular))
+                        .foregroundStyle(active ? .primary : .secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background {
+                            if active {
+                                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                    .fill(activeSegmentFill)
+                                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 1, y: 0.5)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .onChange(of: settings.httpPort) { _, newValue in
-            portText = String(newValue)
-            portValidationError = nil
+        .padding(3)
+        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+    }
+
+    private var miniDetachedOverlayPreview: some View {
+        let level: Float
+        if case .listening(_, _, let audioLevel) = appDelegate.dictationState {
+            level = audioLevel
+        } else {
+            level = 0.22
         }
+        let baseHeights: [CGFloat] = [5, 10, 14, 8, 12, 6]
+        let normalized = OverlayPanel.normalizedWaveformLevel(for: level)
+
+        return HStack(spacing: 5) {
+            miniDisc(systemName: "xmark")
+            HStack(spacing: 3) {
+                ForEach(baseHeights.indices, id: \.self) { index in
+                    let dynamicHeight = max(4, min(14, baseHeights[index] * (0.65 + 0.55 * normalized)))
+                    Capsule()
+                        .fill(Color.white.opacity(0.9))
+                        .frame(width: 2, height: dynamicHeight)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .background(Color(white: 0.08), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+            miniDisc(systemName: "checkmark")
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func miniDisc(systemName: String) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 8.5, weight: .semibold))
+            .foregroundStyle(Color.white.opacity(0.76))
+            .frame(width: 22, height: 22)
+            .background(Color(white: 0.08), in: Circle())
+            .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+    }
+
+    private func sidebarButton<Trailing: View>(
+        title: String,
+        isSelected: Bool,
+        @ViewBuilder trailing: () -> Trailing,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                Spacer()
+                trailing()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func settingRow<Control: View>(
+        title: String,
+        subtitle: String? = nil,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            control()
+        }
+        .padding(.vertical, 12)
+    }
+
+    private func permissionRow(
+        title: String,
+        granted: Bool,
+        onAllow: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.primary)
+            Spacer()
+            if granted {
+                Text("Granted")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+            } else {
+                monochromePrimaryButton("Allow", action: onAllow)
+            }
+        }
+        .padding(.vertical, 13)
+    }
+
+    private func monochromePrimaryButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5.5)
+                .background(Color.primary, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func monochromeSecondaryButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5.5)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.13), lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func monochromeNotice(title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.primary)
+            Text(detail)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+        )
     }
 
     @ViewBuilder
-    private var dictationControls: some View {
-        switch appDelegate.dictationState {
-        case .listening:
-            HStack(spacing: 6) {
-                Button("Stop & Insert") {
-                    appDelegate.stopDictation()
-                }
-                .buttonStyle(.borderedProminent)
-                Button("Cancel") {
-                    appDelegate.cancelDictation()
-                }
-            }
-        case .finalizing:
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.small)
-                Button("Cancel") {
-                    appDelegate.cancelDictation()
-                }
-            }
-        case .idle, .cancelled, .error:
-            Button("Start Dictation") {
-                appDelegate.toggleDictation()
-            }
-            .disabled(!appDelegate.hasLoadedModels)
+    private func statusDot(ready: Bool) -> some View {
+        if ready {
+            Circle()
+                .fill(Color.primary)
+                .frame(width: 6.5, height: 6.5)
+        } else {
+            Circle()
+                .strokeBorder(Color.secondary, lineWidth: 1.4)
+                .frame(width: 6.5, height: 6.5)
         }
     }
 
-    private var dictationHeadline: String {
-        switch appDelegate.dictationState {
-        case .listening:
-            return "Listening…"
-        case .finalizing:
-            return "Finalizing…"
-        case .cancelled(let reason):
-            return reason
-        case .error(let message):
-            return message
-        case .idle:
-            return appDelegate.hasLoadedModels ? "Ready to Dictate" : "Models Unavailable"
-        }
+    private var hairlineHorizontal: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.08))
+            .frame(height: 1)
     }
 
-    private var hotkeyStatusLabel: String {
+    private var hairlineVertical: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.08))
+            .frame(width: 1)
+    }
+
+    private var sidebarBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0.075, green: 0.078, blue: 0.094)
+            : Color(red: 0.945, green: 0.950, blue: 0.962)
+    }
+
+    private var canvasBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0.094, green: 0.098, blue: 0.114)
+            : Color(red: 0.980, green: 0.982, blue: 0.988)
+    }
+
+    private var activeSegmentFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.16) : Color.white
+    }
+
+    private var sidebarFooterText: String {
+        if appDelegate.modelLoadError != nil {
+            return "Models missing"
+        }
+        if appDelegate.hotkeyDisabledReason != nil || appDelegate.needsPermissionAttention {
+            return "Setup needed"
+        }
+        return "TinyASR · Offline"
+    }
+
+    private var listenerStatusLabel: String {
         switch appDelegate.hotkeyMonitorMode {
         case .activeTap:
             return "Active"
@@ -270,101 +468,28 @@ struct SettingsView: View {
         }
     }
 
-    private var hotkeyStatusColor: Color {
+    private var listenerSubtitle: String {
+        if let disabledReason = appDelegate.hotkeyDisabledReason {
+            return disabledReason
+        }
         switch appDelegate.hotkeyMonitorMode {
         case .activeTap:
-            return .green
+            return "Global event tap active"
         case .listenOnlyTap:
-            return .orange
+            return "Passive listener active"
         case .inactive:
-            return .red
+            return "Enable access to activate shortcut"
         }
     }
 
-    private var hotkeyInactiveGuidance: String {
-        if !appDelegate.permissionStatus.accessibilityGranted
-            && !appDelegate.permissionStatus.inputMonitoringGranted
-        {
-            return "Enable Accessibility and Input Monitoring below so holding \(settings.hotkey.displayName) triggers dictation."
-        }
-        return "Permissions are checked, but macOS has not enabled the global shortcut tap yet. Enable Input Monitoring if off, then click Restart yap."
-    }
-
-    private func statusPill(label: String, color: Color) -> some View {
-        Text(label)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.14), in: Capsule())
-    }
-
-    @ViewBuilder
-    private func permissionRow(
-        title: String,
-        granted: Bool,
-        canRequest: Bool,
-        requestTitle: String,
-        onRequest: @escaping () -> Void,
-        onOpenSettings: @escaping () -> Void
-    ) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-            Spacer()
-            statusPill(label: granted ? "Granted" : "Missing", color: granted ? .green : .red)
-
-            if !granted && canRequest {
-                Button(requestTitle, action: onRequest)
-                    .controlSize(.small)
-            }
-            Button("Open System Settings", action: onOpenSettings)
-                .controlSize(.small)
-        }
-    }
-
-    private func errorBanner(title: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.red)
-            Text(detail)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-    }
-
-    private func commitPort() {
-        let trimmed = portText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsed = Int(trimmed), AppSettings.validPortRange.contains(parsed) else {
-            portValidationError = "Enter a port between \(AppSettings.validPortRange.lowerBound) and \(AppSettings.validPortRange.upperBound)."
-            return
-        }
-        portValidationError = nil
-        settings.httpPort = parsed
-    }
-
-    private func snippet(port: Int, language: String) -> String {
-        """
-        curl http://127.0.0.1:\(port)/v1/health
-        curl -X POST --data-binary @clip.wav \\
-          -H "Content-Type: audio/wav" \\
-          "http://127.0.0.1:\(port)/v1/transcribe?lang=\(language)"
-        # Stream PCM: ws://127.0.0.1:\(port)/v1/stream?lang=\(language)
-        """
-    }
-
-    private func copySnippet(port: Int) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(snippet(port: port, language: settings.language), forType: .string)
-        didCopySnippet = true
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            didCopySnippet = false
+    private func hotkeySymbol(_ preset: HotkeyPreset) -> String {
+        switch preset {
+        case .rightOption, .leftOption:
+            return "⌥"
+        case .rightCommand:
+            return "⌘"
+        case .control:
+            return "⌃"
         }
     }
 

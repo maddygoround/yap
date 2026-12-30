@@ -6,13 +6,6 @@ import Foundation
 import SwiftUI
 import YapEngine
 import YapMac
-import YapServer
-
-enum LocalServerStatus: Equatable {
-    case stopped
-    case starting
-    case running(port: Int)
-}
 
 private final class SelectedLanguageBox: @unchecked Sendable {
     private let lock = NSLock()
@@ -31,64 +24,6 @@ private final class SelectedLanguageBox: @unchecked Sendable {
     }
 }
 
-private final class ServerLifecycleBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var activeServer: YapServer?
-    private var startingServer: YapServer?
-    private var terminating = false
-
-    func beginStarting(_ server: YapServer) -> Bool {
-        lock.withLock {
-            guard !terminating else { return false }
-            startingServer = server
-            return true
-        }
-    }
-
-    func finishStarting(_ server: YapServer) -> Bool {
-        lock.withLock {
-            if startingServer === server {
-                startingServer = nil
-            }
-            guard !terminating else { return false }
-            activeServer = server
-            return true
-        }
-    }
-
-    func clearStarting(_ server: YapServer) {
-        lock.withLock {
-            if startingServer === server {
-                startingServer = nil
-            }
-        }
-    }
-
-    func takeActive() -> YapServer? {
-        lock.withLock {
-            let current = activeServer
-            activeServer = nil
-            return current
-        }
-    }
-
-    func beginTermination() -> [YapServer] {
-        lock.withLock {
-            terminating = true
-            var servers: [YapServer] = []
-            if let activeServer {
-                servers.append(activeServer)
-                self.activeServer = nil
-            }
-            if let startingServer {
-                servers.append(startingServer)
-                self.startingServer = nil
-            }
-            return servers
-        }
-    }
-}
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     let settings = AppSettings()
@@ -97,8 +32,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var supportedLanguages: [String] = [AppSettings.defaultLanguage]
     @Published private(set) var modelLoadError: String?
     @Published private(set) var dictationState: DictationState = .idle
-    @Published private(set) var serverStatus: LocalServerStatus = .stopped
-    @Published private(set) var serverError: String?
     @Published private(set) var permissionStatus = PermissionStatus(
         microphoneGranted: false,
         accessibilityGranted: false,
@@ -110,7 +43,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     private let overlayPanel = OverlayPanel.makePanel()
     private let languageBox = SelectedLanguageBox(language: AppSettings.defaultLanguage)
-    private let serverBox = ServerLifecycleBox()
 
     private var models: YapModels?
     private var hotkeyMonitor: HotkeyMonitor?
@@ -123,10 +55,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     private var activeSessionLanguage: String = AppSettings.defaultLanguage
     private var wasDictationActive = false
-    private var desiredServerGeneration: UInt64 = 0
-    private var lastFailedServerGeneration: UInt64?
-    private var serverNeedsReconcile = false
-    private var serverTransitionTask: Task<Void, Never>?
 
     var hasLoadedModels: Bool {
         models != nil
@@ -154,11 +82,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         observeSettings()
         statusBarController = StatusBarController(appDelegate: self)
         openSettings()
-
-        if settings.httpApiEnabled && models != nil {
-            desiredServerGeneration &+= 1
-            requestServerReconcile()
-        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -180,19 +103,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         dictationController?.cancel()
         hotkeyMonitor?.stop()
         overlayPanel.orderOut(nil)
-        serverTransitionTask?.cancel()
-
-        let serversToStop = serverBox.beginTermination()
-        guard !serversToStop.isEmpty else { return }
-
-        let semaphore = DispatchSemaphore(value: 0)
-        Task.detached {
-            for server in serversToStop {
-                await server.stop()
-            }
-            semaphore.signal()
-        }
-        _ = semaphore.wait(timeout: .now() + .seconds(2))
     }
 
     func toggleDictation() {
@@ -216,19 +126,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     func cancelDictation() {
         dictationController?.cancel()
-    }
-
-    func toggleHTTPApi() {
-        guard models != nil else { return }
-        settings.httpApiEnabled.toggle()
-    }
-
-    func retryServer() {
-        guard models != nil, settings.httpApiEnabled else { return }
-        lastFailedServerGeneration = nil
-        serverError = nil
-        desiredServerGeneration &+= 1
-        requestServerReconcile()
     }
 
     func refreshPermissions() {
@@ -296,21 +193,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
         dictationController?.cancel()
         hotkeyMonitor?.stop()
-        serverTransitionTask?.cancel()
 
-        Task { @MainActor [weak self] in
-            if let self {
-                let serversToStop = self.serverBox.beginTermination()
-                for server in serversToStop {
-                    await Self.stopOffMainActor(server)
-                }
-            }
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.createsNewApplicationInstance = true
-            NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration) { _, _ in
-                DispatchQueue.main.async {
-                    NSApp.terminate(nil)
-                }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration) { _, _ in
+            DispatchQueue.main.async {
+                NSApp.terminate(nil)
             }
         }
     }
@@ -329,7 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         window.title = "yap"
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.isReleasedWhenClosed = false
-        window.setContentSize(NSSize(width: 500, height: 700))
+        window.setContentSize(NSSize(width: 580, height: 370))
         window.center()
         settingsWindow = window
 
@@ -459,13 +347,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
-        let settingsItem = NSMenuItem(
-            title: "Open yap Window…",
+        let openItem = NSMenuItem(
+            title: "Open yap…",
             action: #selector(handleOpenSettingsMenuItem),
             keyEquivalent: ","
         )
-        settingsItem.target = self
-        appMenu.addItem(settingsItem)
+        openItem.target = self
+        appMenu.addItem(openItem)
         appMenu.addItem(.separator())
         appMenu.addItem(
             withTitle: "Quit yap",
@@ -509,21 +397,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         dictationState = newState
         overlayPanel.update(
             state: newState,
-            language: isActive ? activeSessionLanguage : settings.language,
-            shortcutHint: overlayShortcutHint()
+            language: isActive ? activeSessionLanguage : settings.language
         )
 
         if wasActive && !isActive {
             hotkeyMonitor?.notifySessionEndedExternally()
-        }
-    }
-
-    private func overlayShortcutHint() -> String {
-        switch settings.triggerMode {
-        case .hold:
-            return "Release \(settings.hotkey.shortLabel) or click ■"
-        case .toggle:
-            return "Tap \(settings.hotkey.shortLabel) or click ■"
         }
     }
 
@@ -562,152 +440,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                 self?.hotkeyMonitor?.updateConfiguration(preset: preset, triggerMode: triggerMode)
             }
             .store(in: &cancellables)
-
-        settings.$httpApiEnabled
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] enabled in
-                guard let self else { return }
-                if !enabled {
-                    self.serverError = nil
-                    self.lastFailedServerGeneration = nil
-                }
-                self.desiredServerGeneration &+= 1
-                self.requestServerReconcile()
-            }
-            .store(in: &cancellables)
-
-        settings.$httpPort
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                guard let self else { return }
-                self.desiredServerGeneration &+= 1
-                self.lastFailedServerGeneration = nil
-                if self.settings.httpApiEnabled {
-                    self.requestServerReconcile()
-                } else {
-                    self.serverError = nil
-                }
-            }
-            .store(in: &cancellables)
-    }
-
-    private func requestServerReconcile() {
-        serverNeedsReconcile = true
-        guard serverTransitionTask == nil else { return }
-
-        serverTransitionTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.serverTransitionTask = nil }
-            await self.runServerReconcileLoop()
-        }
-    }
-
-    private func runServerReconcileLoop() async {
-        while serverNeedsReconcile && !Task.isCancelled {
-            serverNeedsReconcile = false
-            let enabled = settings.httpApiEnabled
-            let port = settings.httpPort
-            let generation = desiredServerGeneration
-
-            guard enabled, let models else {
-                serverError = nil
-                lastFailedServerGeneration = nil
-                if let active = serverBox.takeActive() {
-                    await Self.stopOffMainActor(active)
-                }
-                serverStatus = .stopped
-                continue
-            }
-
-            if case .running(let activePort) = serverStatus, activePort == port {
-                serverError = nil
-                continue
-            }
-
-            if lastFailedServerGeneration == generation {
-                continue
-            }
-
-            serverStatus = .starting
-            serverError = nil
-
-            if let active = serverBox.takeActive() {
-                await Self.stopOffMainActor(active)
-            }
-
-            guard !Task.isCancelled && !serverNeedsReconcile else {
-                continue
-            }
-
-            let candidate = YapServer(models: models, port: port)
-            guard serverBox.beginStarting(candidate) else {
-                serverStatus = .stopped
-                return
-            }
-
-            do {
-                let boundPort = try await Task.detached {
-                    try await candidate.start()
-                }.value
-
-                guard !Task.isCancelled else {
-                    serverBox.clearStarting(candidate)
-                    await Self.stopOffMainActor(candidate)
-                    serverStatus = .stopped
-                    return
-                }
-
-                guard !serverNeedsReconcile,
-                      settings.httpApiEnabled,
-                      settings.httpPort == port,
-                      desiredServerGeneration == generation
-                else {
-                    serverBox.clearStarting(candidate)
-                    await Self.stopOffMainActor(candidate)
-                    if !settings.httpApiEnabled {
-                        serverStatus = .stopped
-                    }
-                    continue
-                }
-
-                guard serverBox.finishStarting(candidate) else {
-                    await Self.stopOffMainActor(candidate)
-                    serverStatus = .stopped
-                    return
-                }
-
-                lastFailedServerGeneration = nil
-                serverStatus = .running(port: boundPort)
-            } catch {
-                serverBox.clearStarting(candidate)
-                await Self.stopOffMainActor(candidate)
-                guard !Task.isCancelled else {
-                    serverStatus = .stopped
-                    return
-                }
-                guard !serverNeedsReconcile,
-                      settings.httpApiEnabled,
-                      settings.httpPort == port,
-                      desiredServerGeneration == generation
-                else {
-                    if !settings.httpApiEnabled {
-                        serverError = nil
-                        serverStatus = .stopped
-                    }
-                    continue
-                }
-                lastFailedServerGeneration = generation
-                serverStatus = .stopped
-                serverError = "Could not listen on 127.0.0.1:\(port): \(error.localizedDescription)"
-            }
-        }
-    }
-
-    private static func stopOffMainActor(_ server: YapServer) async {
-        await Task.detached {
-            await server.stop()
-        }.value
     }
 }
