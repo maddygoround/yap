@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+dist/
+Vendor/
+Sources/CTinyASR/include/tinyasr.h
+.DS_Store
+.superpowers/
+.worktrees/
