@@ -206,7 +206,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             if appDelegate.needsPermissionAttention {
                 return "Setup needed — open yap"
             }
-            return "Ready · English · Offline"
+            return "Ready · English"
         }
     }
 

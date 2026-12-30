@@ -511,7 +511,7 @@ struct SettingsView: View {
         if appDelegate.hotkeyDisabledReason != nil || appDelegate.needsPermissionAttention {
             return "Setup needed"
         }
-        return "Ready · Offline"
+        return "Ready"
     }
 
     private var listenerStatusLabel: String {
