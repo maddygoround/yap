@@ -30,7 +30,7 @@ The whole pipeline runs locally on your Mac:
 
 - Silence is filtered with [Silero VAD](https://github.com/snakers4/silero-vad).
 - Speech recognition runs on [tinyasr](https://github.com/dkaraush/tinyasr), a lightweight quantized CTC model.
-- Four languages (English, Spanish, Italian, and Portuguese) ship inside the 36 MB download, so Yap works offline from the first launch without downloading extra models.
+- The English speech model ships inside the 36 MB download, so Yap works offline from the first launch without downloading extra files.
 - Built natively for macOS 15+ (Apple Silicon), asking only for Microphone and Accessibility permissions.
 
 ## Download
@@ -39,7 +39,7 @@ Download the latest macOS release at [mrthd.me/yap](https://mrthd.me/yap).
 
 ## Acknowledgments
 
-- [tinyasr](https://github.com/dkaraush/tinyasr) for fast, tiny, multilingual on-device speech recognition
+- [tinyasr](https://github.com/dkaraush/tinyasr) for fast, tiny on-device speech recognition
 - [Silero VAD](https://github.com/snakers4/silero-vad) for lightweight voice activity detection
 
 ## License
