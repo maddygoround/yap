@@ -96,7 +96,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                miniDetachedOverlayPreview
+                miniWhisperRibbonPreview
             }
             .padding(.bottom, 18)
 
@@ -251,42 +251,77 @@ struct SettingsView: View {
         .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
     }
 
-    private var miniDetachedOverlayPreview: some View {
+    private var miniWhisperRibbonPreview: some View {
         let level: Float
         if case .listening(_, _, let audioLevel) = appDelegate.dictationState {
-            level = audioLevel
+            level = VoiceAnalyzer.normalizedLoudness(rms: audioLevel)
         } else {
-            level = 0.22
+            level = 0.58
         }
-        let baseHeights: [CGFloat] = [5, 10, 14, 8, 12, 6]
-        let normalized = OverlayPanel.normalizedWaveformLevel(for: level)
+        let amplitude = OverlayPanel.ribbonPeakAmplitude(forNormalizedLevel: level, maxAmplitude: 5.5)
 
         return HStack(spacing: 5) {
-            miniDisc(systemName: "xmark")
-            HStack(spacing: 3) {
-                ForEach(baseHeights.indices, id: \.self) { index in
-                    let dynamicHeight = max(4, min(14, baseHeights[index] * (0.65 + 0.55 * normalized)))
-                    Capsule()
-                        .fill(Color.white.opacity(0.9))
-                        .frame(width: 2, height: dynamicHeight)
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 24)
-            .background(Color(white: 0.08), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
-            miniDisc(systemName: "checkmark")
-        }
-        .accessibilityHidden(true)
-    }
+            Image(systemName: "xmark")
+                .font(.system(size: 7.5, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.66))
+                .frame(width: 16, height: 16)
 
-    private func miniDisc(systemName: String) -> some View {
-        Image(systemName: systemName)
-            .font(.system(size: 8.5, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.76))
-            .frame(width: 22, height: 22)
-            .background(Color(white: 0.08), in: Circle())
-            .overlay(Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8))
+            Canvas { graphics, size in
+                let midY = size.height * 0.5
+                var primary = Path()
+                var secondary = Path()
+                let steps = 36
+                for index in 0...steps {
+                    let u = Double(index) / Double(steps)
+                    let x = u * size.width
+                    let env = pow(sin(.pi * u), 1.5)
+                    let y1 = midY + env * Double(amplitude) * sin(2.0 * .pi * 2.5 * u)
+                    let y2 = midY + env * Double(amplitude) * 0.72 * sin(2.0 * .pi * 3.6 * u + 1.2)
+                    if index == 0 {
+                        primary.move(to: CGPoint(x: x, y: y1))
+                        secondary.move(to: CGPoint(x: x, y: y2))
+                    } else {
+                        primary.addLine(to: CGPoint(x: x, y: y1))
+                        secondary.addLine(to: CGPoint(x: x, y: y2))
+                    }
+                }
+                let fadePrimary = Gradient(stops: [
+                    .init(color: .white.opacity(0), location: 0),
+                    .init(color: .white.opacity(0.92), location: 0.18),
+                    .init(color: .white.opacity(0.92), location: 0.82),
+                    .init(color: .white.opacity(0), location: 1),
+                ])
+                let fadeSecondary = Gradient(stops: [
+                    .init(color: .white.opacity(0), location: 0),
+                    .init(color: .white.opacity(0.38), location: 0.18),
+                    .init(color: .white.opacity(0.38), location: 0.82),
+                    .init(color: .white.opacity(0), location: 1),
+                ])
+                let start = CGPoint(x: 0, y: midY)
+                let end = CGPoint(x: size.width, y: midY)
+                graphics.stroke(
+                    secondary,
+                    with: .linearGradient(fadeSecondary, startPoint: start, endPoint: end),
+                    style: StrokeStyle(lineWidth: 1.0, lineCap: .round, lineJoin: .round)
+                )
+                graphics.stroke(
+                    primary,
+                    with: .linearGradient(fadePrimary, startPoint: start, endPoint: end),
+                    style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round)
+                )
+            }
+            .frame(width: 58, height: 14)
+
+            Image(systemName: "checkmark")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.66))
+                .frame(width: 16, height: 16)
+        }
+        .padding(.horizontal, 4)
+        .frame(height: 24)
+        .background(Color(white: 0.075), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.9))
+        .accessibilityHidden(true)
     }
 
     private func sidebarButton<Trailing: View>(

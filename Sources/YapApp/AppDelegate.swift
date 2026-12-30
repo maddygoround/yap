@@ -279,6 +279,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             controller.onStateChange = { [weak self] newState in
                 self?.handleDictationStateChange(newState)
             }
+            controller.onAudioTelemetry = { [weak self] telemetry in
+                self?.overlayPanel.pushAudioTelemetry(telemetry)
+            }
             self.dictationController = controller
 
             let monitor = HotkeyMonitor(
