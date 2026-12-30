@@ -13,6 +13,9 @@ struct SettingsView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedSection: SidebarSection = .dictation
+    @State private var hoveringTinyASR = false
+
+    private static let tinyASRURL = URL(string: "https://github.com/dkaraush/tinyasr")!
 
     var body: some View {
         HStack(spacing: 0) {
@@ -121,7 +124,7 @@ struct SettingsView: View {
                 monochromeNotice(title: "Models unavailable", detail: modelLoadError)
                     .padding(.vertical, 12)
             } else {
-                settingRow(title: "Language", subtitle: "Bundled offline tinyasr model") {
+                settingRow(title: "Language", subtitle: "Bundled offline speech model") {
                     Text("English")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -147,9 +150,32 @@ struct SettingsView: View {
             }
 
             Spacer()
+
+            HStack(spacing: 4) {
+                Text("Speech recognition powered by")
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.tertiary)
+                Button {
+                    NSWorkspace.shared.open(Self.tinyASRURL)
+                } label: {
+                    HStack(spacing: 2.5) {
+                        Text("tinyasr")
+                            .font(.system(size: 11, weight: .medium))
+                            .underline(hoveringTinyASR)
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                    }
+                    .foregroundStyle(hoveringTinyASR ? .primary : .secondary)
+                }
+                .buttonStyle(.plain)
+                .onHover { hoveringTinyASR = $0 }
+                .help("Open dkaraush/tinyasr on GitHub")
+                Spacer()
+            }
         }
         .padding(.horizontal, 24)
-        .padding(.vertical, 20)
+        .padding(.top, 20)
+        .padding(.bottom, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
@@ -485,7 +511,7 @@ struct SettingsView: View {
         if appDelegate.hotkeyDisabledReason != nil || appDelegate.needsPermissionAttention {
             return "Setup needed"
         }
-        return "TinyASR · Offline"
+        return "Ready · Offline"
     }
 
     private var listenerStatusLabel: String {
