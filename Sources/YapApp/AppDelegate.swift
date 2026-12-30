@@ -60,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
     private var activeSessionLanguage: String = AppSettings.defaultLanguage
     private var wasDictationActive = false
     private var dictationActivityToken: NSObjectProtocol?
+    private var attemptedActiveTapUpgrade = false
 
     var hasLoadedModels: Bool {
         models != nil
@@ -257,9 +258,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
             canRequestMicrophone = newCanRequestMic
         }
 
-        if newStatus.accessibilityGranted || newStatus.inputMonitoringGranted {
-            ensureHotkeyMonitorRunning()
+        if OnboardingFlow.shouldStartHotkeyMonitor(permissions: newStatus) {
+            ensureHotkeyMonitorRunning(accessibilityGranted: newStatus.accessibilityGranted)
         } else {
+            attemptedActiveTapUpgrade = false
+            if hotkeyMonitor?.isRunning == true {
+                hotkeyMonitor?.stop()
+            }
             syncHotkeyMonitorMode()
         }
 
@@ -268,6 +273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
 
     func retryHotkeyMonitor() {
         hotkeyDisabledReason = nil
+        attemptedActiveTapUpgrade = false
         hotkeyMonitor?.stop()
         refreshPermissions()
     }
@@ -417,7 +423,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
                 }
             )
             self.hotkeyMonitor = monitor
-            ensureHotkeyMonitorRunning()
         } catch {
             self.models = nil
             self.modelLoadError = error.localizedDescription
@@ -425,7 +430,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
         }
     }
 
-    private func ensureHotkeyMonitorRunning() {
+    private func ensureHotkeyMonitorRunning(accessibilityGranted: Bool) {
         guard let hotkeyMonitor else {
             syncHotkeyMonitorMode()
             return
@@ -434,7 +439,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
             syncHotkeyMonitorMode()
             return
         }
-        if !hotkeyMonitor.isRunning {
+        if OnboardingFlow.shouldUpgradeTapToActive(
+            currentMode: hotkeyMonitor.mode,
+            accessibilityGranted: accessibilityGranted
+        ) && !attemptedActiveTapUpgrade {
+            attemptedActiveTapUpgrade = true
+            hotkeyMonitor.stop()
+            _ = hotkeyMonitor.start()
+        } else if !hotkeyMonitor.isRunning {
             _ = hotkeyMonitor.start()
         }
         syncHotkeyMonitorMode()
@@ -570,7 +582,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
     private func observeSettings() {
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
-                self?.refreshPermissions()
+                guard let self else { return }
+                self.attemptedActiveTapUpgrade = false
+                self.refreshPermissions()
             }
             .store(in: &cancellables)
 
