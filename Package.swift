@@ -21,5 +21,13 @@ let package = Package(
             name: "CTinyASRTests",
             dependencies: ["CTinyASR"]
         ),
+        .target(
+            name: "YapEngine",
+            dependencies: ["CTinyASR"]
+        ),
+        .testTarget(
+            name: "YapEngineTests",
+            dependencies: ["YapEngine"]
+        ),
     ]
 )
