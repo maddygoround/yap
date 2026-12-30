@@ -37,11 +37,11 @@ let package = Package(
         ),
         .executableTarget(
             name: "YapCLI",
-            dependencies: ["YapEngine"]
+            dependencies: ["YapEngine", "YapServer"]
         ),
         .testTarget(
             name: "YapCLITests",
-            dependencies: ["YapEngine", "YapCLI"]
+            dependencies: ["YapEngine", "YapServer", "YapCLI"]
         ),
         .target(
             name: "YapServer",
