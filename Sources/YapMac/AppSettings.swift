@@ -85,6 +85,7 @@ public enum TriggerMode: String, CaseIterable, Codable, Sendable {
 
 public final class AppSettings: ObservableObject {
     public static let defaultHotkey: HotkeyPreset = .rightOption
+    public static let defaultShortcut: HotkeyShortcut = .defaultShortcut
     public static let defaultTriggerMode: TriggerMode = .hold
     public static let defaultLanguage = "en"
     public static let defaultHTTPApiEnabled = false
@@ -93,6 +94,7 @@ public final class AppSettings: ObservableObject {
 
     private enum Keys {
         static let hotkey = "yap.hotkey"
+        static let shortcut = "yap.shortcut"
         static let triggerMode = "yap.triggerMode"
         static let language = "yap.language"
         static let httpApiEnabled = "yap.httpApiEnabled"
@@ -100,9 +102,30 @@ public final class AppSettings: ObservableObject {
     }
 
     private let defaults: UserDefaults
+    private var syncingShortcut = false
 
     @Published public var hotkey: HotkeyPreset {
-        didSet { defaults.set(hotkey.rawValue, forKey: Keys.hotkey) }
+        didSet {
+            defaults.set(hotkey.rawValue, forKey: Keys.hotkey)
+            guard !syncingShortcut else { return }
+            syncingShortcut = true
+            shortcut = HotkeyShortcut(preset: hotkey)
+            syncingShortcut = false
+        }
+    }
+
+    @Published public var shortcut: HotkeyShortcut {
+        didSet {
+            if let data = try? JSONEncoder().encode(shortcut) {
+                defaults.set(data, forKey: Keys.shortcut)
+            }
+            guard !syncingShortcut else { return }
+            if let preset = shortcut.matchingPreset, hotkey != preset {
+                syncingShortcut = true
+                hotkey = preset
+                syncingShortcut = false
+            }
+        }
     }
 
     @Published public var triggerMode: TriggerMode {
@@ -130,8 +153,18 @@ public final class AppSettings: ObservableObject {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        self.hotkey = defaults.string(forKey: Keys.hotkey)
+        let loadedPreset = defaults.string(forKey: Keys.hotkey)
             .flatMap(HotkeyPreset.init(rawValue:)) ?? Self.defaultHotkey
+        let loadedShortcut: HotkeyShortcut
+        if let data = defaults.data(forKey: Keys.shortcut),
+           let decoded = try? JSONDecoder().decode(HotkeyShortcut.self, from: data)
+        {
+            loadedShortcut = decoded
+        } else {
+            loadedShortcut = HotkeyShortcut(preset: loadedPreset)
+        }
+        self.hotkey = loadedShortcut.matchingPreset ?? loadedPreset
+        self.shortcut = loadedShortcut
         self.triggerMode = defaults.string(forKey: Keys.triggerMode)
             .flatMap(TriggerMode.init(rawValue:)) ?? Self.defaultTriggerMode
         self.language = defaults.string(forKey: Keys.language) ?? Self.defaultLanguage
@@ -142,11 +175,11 @@ public final class AppSettings: ObservableObject {
     }
 
     public var shortcutSummary: String {
-        "\(triggerMode.actionVerb) \(hotkey.displayName)"
+        "\(triggerMode.actionVerb) \(shortcut.displayName)"
     }
 
     public var compactShortcutSummary: String {
-        "\(triggerMode.actionVerb) \(hotkey.shortLabel)"
+        "\(triggerMode.actionVerb) \(shortcut.shortLabel)"
     }
 
     public static func validatedPort(_ port: Int) -> Int {
