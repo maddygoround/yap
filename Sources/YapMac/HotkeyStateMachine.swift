@@ -43,6 +43,23 @@ public struct HotkeyStateMachine: Sendable {
         state = .idle
     }
 
+    public mutating func reconcile(isHotkeyPressed: Bool) -> HotkeyAction {
+        guard !isHotkeyPressed else {
+            return .none
+        }
+
+        switch state {
+        case .holding, .pendingToggleStop:
+            state = .idle
+            return .stop
+        case .pendingToggleStart, .suppressed:
+            state = .idle
+            return .none
+        case .idle, .toggleActive:
+            return .none
+        }
+    }
+
     public mutating func handle(_ input: HotkeyInput) -> HotkeyAction {
         switch input {
         case .modifierChanged(let keyCode, let isPressed):

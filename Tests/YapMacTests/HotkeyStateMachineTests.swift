@@ -96,4 +96,31 @@ struct HotkeyStateMachineTests {
         #expect(toggleMachine.handle(.sessionEndedExternally) == .none)
         #expect(toggleMachine.handle(.escapePressed) == .none)
     }
+
+    @Test
+    func reconcileUnsticksHoldAndPendingStopWithoutSpuriousToggleStart() {
+        var holdMachine = HotkeyStateMachine(preset: .rightOption, triggerMode: .hold)
+        #expect(holdMachine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: true)) == .start)
+        #expect(holdMachine.reconcile(isHotkeyPressed: true) == .none)
+        #expect(holdMachine.reconcile(isHotkeyPressed: false) == .stop)
+        #expect(holdMachine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: true)) == .start)
+
+        var suppressedMachine = HotkeyStateMachine(preset: .rightOption, triggerMode: .hold)
+        #expect(suppressedMachine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: true)) == .start)
+        #expect(suppressedMachine.handle(.keyDown(keyCode: kVK_RightArrow)) == .cancel(swallowKey: false))
+        #expect(suppressedMachine.reconcile(isHotkeyPressed: false) == .none)
+        #expect(suppressedMachine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: true)) == .start)
+
+        var toggleMachine = HotkeyStateMachine(preset: .rightOption, triggerMode: .toggle)
+        #expect(toggleMachine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: true)) == .none)
+        #expect(toggleMachine.reconcile(isHotkeyPressed: false) == .none)
+        #expect(toggleMachine.handle(.escapePressed) == .none)
+
+        #expect(toggleMachine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: true)) == .none)
+        #expect(toggleMachine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: false)) == .start)
+        #expect(toggleMachine.reconcile(isHotkeyPressed: false) == .none)
+        #expect(toggleMachine.handle(.modifierChanged(keyCode: kVK_RightOption, isPressed: true)) == .none)
+        #expect(toggleMachine.reconcile(isHotkeyPressed: false) == .stop)
+        #expect(toggleMachine.handle(.escapePressed) == .none)
+    }
 }

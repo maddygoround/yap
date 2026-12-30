@@ -1,18 +1,93 @@
 import ApplicationServices
 import Carbon.HIToolbox
 import Foundation
+import IOKit.hidsystem
 
 struct ModifierKeyTracker: Sendable {
+    private struct Descriptor: Sendable {
+        let aggregateFlag: CGEventFlags
+        let keyMask: UInt64?
+        let familyMask: UInt64
+    }
+
+    private static let altFamilyMask = UInt64(NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK)
+    private static let commandFamilyMask = UInt64(NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK)
+    private static let controlFamilyMask = UInt64(NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK)
+    private static let shiftFamilyMask = UInt64(NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK)
+
+    private static let descriptors: [Int: Descriptor] = [
+        kVK_Option: Descriptor(
+            aggregateFlag: .maskAlternate,
+            keyMask: UInt64(NX_DEVICELALTKEYMASK),
+            familyMask: altFamilyMask
+        ),
+        kVK_RightOption: Descriptor(
+            aggregateFlag: .maskAlternate,
+            keyMask: UInt64(NX_DEVICERALTKEYMASK),
+            familyMask: altFamilyMask
+        ),
+        kVK_Command: Descriptor(
+            aggregateFlag: .maskCommand,
+            keyMask: UInt64(NX_DEVICELCMDKEYMASK),
+            familyMask: commandFamilyMask
+        ),
+        kVK_RightCommand: Descriptor(
+            aggregateFlag: .maskCommand,
+            keyMask: UInt64(NX_DEVICERCMDKEYMASK),
+            familyMask: commandFamilyMask
+        ),
+        kVK_Control: Descriptor(
+            aggregateFlag: .maskControl,
+            keyMask: UInt64(NX_DEVICELCTLKEYMASK),
+            familyMask: controlFamilyMask
+        ),
+        kVK_RightControl: Descriptor(
+            aggregateFlag: .maskControl,
+            keyMask: UInt64(NX_DEVICERCTLKEYMASK),
+            familyMask: controlFamilyMask
+        ),
+        kVK_Shift: Descriptor(
+            aggregateFlag: .maskShift,
+            keyMask: UInt64(NX_DEVICELSHIFTKEYMASK),
+            familyMask: shiftFamilyMask
+        ),
+        kVK_RightShift: Descriptor(
+            aggregateFlag: .maskShift,
+            keyMask: UInt64(NX_DEVICERSHIFTKEYMASK),
+            familyMask: shiftFamilyMask
+        ),
+        kVK_CapsLock: Descriptor(aggregateFlag: .maskAlphaShift, keyMask: nil, familyMask: 0),
+        kVK_Function: Descriptor(aggregateFlag: .maskSecondaryFn, keyMask: nil, familyMask: 0),
+    ]
+
     private(set) var pressedKeyCodes: Set<Int> = []
 
     mutating func handleFlagsChanged(keyCode: Int, flags: CGEventFlags) -> Bool? {
-        guard let flag = Self.modifierFlag(for: keyCode) else {
+        guard let descriptor = Self.descriptors[keyCode] else {
             return nil
         }
 
-        if !flags.contains(flag) {
-            pressedKeyCodes = pressedKeyCodes.filter { Self.modifierFlag(for: $0) != flag }
+        if !flags.contains(descriptor.aggregateFlag) {
+            pressedKeyCodes = pressedKeyCodes.filter {
+                Self.descriptors[$0]?.aggregateFlag != descriptor.aggregateFlag
+            }
             return false
+        }
+
+        if let keyMask = descriptor.keyMask, (flags.rawValue & descriptor.familyMask) != 0 {
+            for (candidateKeyCode, candidate) in Self.descriptors where candidate.familyMask == descriptor.familyMask {
+                if let candidateMask = candidate.keyMask, (flags.rawValue & candidateMask) != 0 {
+                    pressedKeyCodes.insert(candidateKeyCode)
+                } else {
+                    pressedKeyCodes.remove(candidateKeyCode)
+                }
+            }
+            return (flags.rawValue & keyMask) != 0
+        }
+
+        if descriptor.keyMask == nil {
+            pressedKeyCodes.insert(keyCode)
+            return true
         }
 
         if pressedKeyCodes.contains(keyCode) {
@@ -24,27 +99,31 @@ struct ModifierKeyTracker: Sendable {
         return true
     }
 
+    mutating func reconcile(with flags: CGEventFlags) {
+        pressedKeyCodes.removeAll()
+        for (keyCode, descriptor) in Self.descriptors where flags.contains(descriptor.aggregateFlag) {
+            if let keyMask = descriptor.keyMask {
+                if (flags.rawValue & descriptor.familyMask) != 0 && (flags.rawValue & keyMask) != 0 {
+                    pressedKeyCodes.insert(keyCode)
+                }
+            } else {
+                pressedKeyCodes.insert(keyCode)
+            }
+        }
+    }
+
     mutating func reset() {
         pressedKeyCodes.removeAll()
     }
 
-    static func modifierFlag(for keyCode: Int) -> CGEventFlags? {
-        switch keyCode {
-        case kVK_Option, kVK_RightOption:
-            return .maskAlternate
-        case kVK_Command, kVK_RightCommand:
-            return .maskCommand
-        case kVK_Control, kVK_RightControl:
-            return .maskControl
-        case kVK_Shift, kVK_RightShift:
-            return .maskShift
-        case kVK_CapsLock:
-            return .maskAlphaShift
-        case kVK_Function:
-            return .maskSecondaryFn
-        default:
-            return nil
+    static func isKeyPressed(keyCode: Int, in flags: CGEventFlags) -> Bool {
+        guard let descriptor = descriptors[keyCode], flags.contains(descriptor.aggregateFlag) else {
+            return false
         }
+        if let keyMask = descriptor.keyMask, (flags.rawValue & descriptor.familyMask) != 0 {
+            return (flags.rawValue & keyMask) != 0
+        }
+        return true
     }
 }
 
@@ -100,6 +179,9 @@ public final class HotkeyMonitor {
     private let tapHandle = EventTapHandle()
     private var modifierTracker = ModifierKeyTracker()
     private var stateMachine: HotkeyStateMachine
+    private var flagsProvider: @MainActor () -> CGEventFlags = {
+        CGEventSource.flagsState(.combinedSessionState)
+    }
     private let onAction: ActionHandler
 
     public init(
@@ -109,6 +191,16 @@ public final class HotkeyMonitor {
     ) {
         self.stateMachine = HotkeyStateMachine(preset: preset, triggerMode: triggerMode)
         self.onAction = onAction
+    }
+
+    convenience init(
+        preset: HotkeyPreset,
+        triggerMode: TriggerMode,
+        flagsProvider: @escaping @MainActor () -> CGEventFlags,
+        onAction: @escaping ActionHandler
+    ) {
+        self.init(preset: preset, triggerMode: triggerMode, onAction: onAction)
+        self.flagsProvider = flagsProvider
     }
 
     deinit {
@@ -167,10 +259,20 @@ public final class HotkeyMonitor {
         _ = stateMachine.handle(.sessionEndedExternally)
     }
 
-    private func handleEvent(type: CGEventType, keyCode: Int, flags: CGEventFlags) -> Bool {
+    func handleEvent(type: CGEventType, keyCode: Int, flags: CGEventFlags) -> Bool {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             tapHandle.reenable()
+            let currentFlags = flagsProvider()
+            modifierTracker.reconcile(with: currentFlags)
+            let isHotkeyPressed = ModifierKeyTracker.isKeyPressed(
+                keyCode: stateMachine.preset.keyCode,
+                in: currentFlags
+            )
+            let action = stateMachine.reconcile(isHotkeyPressed: isHotkeyPressed)
+            if action != .none {
+                onAction(action)
+            }
             return false
 
         case .flagsChanged:
