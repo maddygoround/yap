@@ -121,15 +121,10 @@ struct SettingsView: View {
                 monochromeNotice(title: "Models unavailable", detail: modelLoadError)
                     .padding(.vertical, 12)
             } else {
-                settingRow(title: "Language", subtitle: "Bundled offline TinyASR pack") {
-                    Picker("", selection: $settings.language) {
-                        ForEach(appDelegate.supportedLanguages, id: \.self) { code in
-                            Text(Self.languageLabel(code)).tag(code)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(width: 164, alignment: .trailing)
+                settingRow(title: "Language", subtitle: "Bundled offline tinyasr model") {
+                    Text("English")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -515,21 +510,6 @@ struct SettingsView: View {
             return "Passive listener active"
         case .inactive:
             return "Enable access to activate shortcut"
-        }
-    }
-
-    private static func languageLabel(_ code: String) -> String {
-        switch code {
-        case "en":
-            return "English (en)"
-        case "es":
-            return "Spanish (es)"
-        case "it":
-            return "Italian (it)"
-        case "pt":
-            return "Portuguese (pt)"
-        default:
-            return code
         }
     }
 }

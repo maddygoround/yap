@@ -192,7 +192,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
         switch appDelegate.dictationState {
         case .listening:
-            return "Listening… · \(appDelegate.settings.language)"
+            return "Listening… · English"
         case .finalizing:
             return "Finalizing…"
         case .cancelled(let reason):
@@ -206,7 +206,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             if appDelegate.needsPermissionAttention {
                 return "Setup needed — open yap"
             }
-            return "Ready · \(appDelegate.settings.language) · Offline"
+            return "Ready · English · Offline"
         }
     }
 

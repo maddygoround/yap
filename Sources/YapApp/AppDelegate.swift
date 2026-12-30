@@ -379,12 +379,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
             self.models = loadedModels
             self.modelLoadError = nil
 
-            let languages = loadedModels.supportedLanguages.isEmpty
-                ? [AppSettings.defaultLanguage]
-                : loadedModels.supportedLanguages
-            self.supportedLanguages = languages
-
-            let resolvedLanguage = (try? loadedModels.validateLanguage(settings.language)) ?? languages[0]
+            let resolvedLanguage = (try? loadedModels.validateLanguage(AppSettings.defaultLanguage))
+                ?? AppSettings.defaultLanguage
+            self.supportedLanguages = [resolvedLanguage]
             if settings.language != resolvedLanguage {
                 settings.language = resolvedLanguage
             }
@@ -592,15 +589,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Obse
             .removeDuplicates()
             .sink { [weak self] newLanguage in
                 guard let self else { return }
-                let resolved: String
-                if let models = self.models {
-                    resolved = (try? models.validateLanguage(newLanguage)) ?? self.supportedLanguages[0]
-                    if resolved != newLanguage {
-                        self.settings.language = resolved
-                        return
-                    }
-                } else {
-                    resolved = newLanguage
+                let resolved = self.supportedLanguages.first ?? AppSettings.defaultLanguage
+                if resolved != newLanguage {
+                    self.settings.language = resolved
+                    return
                 }
                 self.languageBox.set(resolved)
                 if !self.dictationState.isActiveSession {

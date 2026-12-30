@@ -140,7 +140,7 @@ struct OnboardingView: View {
                         appDelegate.relaunchApp()
                     }
                 } else {
-                    Text("100% offline · 4 languages")
+                    Text("100% offline · English")
                         .font(.system(size: 11.5, weight: .regular))
                         .foregroundStyle(.secondary)
                 }
