@@ -12,6 +12,9 @@ let package = Package(
     products: [
         .executable(name: "yap", targets: ["YapCLI"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/apple/swift-nio.git", from: "2.106.1"),
+    ],
     targets: [
         .target(
             name: "CTinyASR",
@@ -39,6 +42,27 @@ let package = Package(
         .testTarget(
             name: "YapCLITests",
             dependencies: ["YapEngine", "YapCLI"]
+        ),
+        .target(
+            name: "YapServer",
+            dependencies: [
+                "YapEngine",
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"),
+                .product(name: "NIOWebSocket", package: "swift-nio"),
+                .product(name: "NIOFoundationCompat", package: "swift-nio"),
+            ]
+        ),
+        .testTarget(
+            name: "YapServerTests",
+            dependencies: [
+                "YapServer",
+                "YapEngine",
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"),
+            ]
         ),
     ]
 )
