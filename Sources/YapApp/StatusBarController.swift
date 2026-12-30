@@ -173,6 +173,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         openWindowItem.target = self
         menu.addItem(openWindowItem)
 
+        let setupGuideItem = NSMenuItem(
+            title: "Run Setup Guide…",
+            action: #selector(handleOpenOnboarding),
+            keyEquivalent: ""
+        )
+        setupGuideItem.target = self
+        menu.addItem(setupGuideItem)
+
         let quitItem = NSMenuItem(title: "Quit yap", action: #selector(handleQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -212,6 +220,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func handleOpenSettings() {
         appDelegate.openSettings()
+    }
+
+    @objc private func handleOpenOnboarding() {
+        appDelegate.openOnboarding(forceStartAtAccess: true)
     }
 
     @objc private func handleQuit() {

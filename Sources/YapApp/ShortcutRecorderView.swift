@@ -4,6 +4,7 @@ import YapMac
 
 struct ShortcutRecorderView: View {
     @Binding var shortcut: HotkeyShortcut
+    var alignment: HorizontalAlignment = .trailing
     let onRecordingChanged: (Bool) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -15,7 +16,7 @@ struct ShortcutRecorderView: View {
     @State private var eventMonitor: Any?
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 4) {
+        VStack(alignment: alignment, spacing: 4) {
             HStack(spacing: 6) {
                 if !isRecording && shortcut != .defaultShortcut {
                     Button {

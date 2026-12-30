@@ -25,9 +25,10 @@ private final class SelectedLanguageBox: @unchecked Sendable {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, ObservableObject {
     let settings = AppSettings()
     let permissions = PermissionService()
+    private let launchAtLogin = LaunchAtLoginService()
 
     @Published private(set) var supportedLanguages: [String] = [AppSettings.defaultLanguage]
     @Published private(set) var modelLoadError: String?
@@ -40,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var canRequestMicrophone = false
     @Published private(set) var hotkeyMonitorMode: HotkeyMonitorMode = .inactive
     @Published private(set) var hotkeyDisabledReason: String?
+    @Published private(set) var launchAtLoginEnabled = false
 
     private let overlayPanel = OverlayPanel.makePanel()
     private let languageBox = SelectedLanguageBox(language: AppSettings.defaultLanguage)
@@ -49,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     private var dictationController: DictationController?
     private var statusBarController: StatusBarController?
     private var settingsWindow: NSWindow?
+    private var onboardingWindow: NSWindow?
+    private var onboardingSession: OnboardingSessionState?
     private var permissionRecoveryTimer: Timer?
     private var localKeyMonitor: Any?
     private var cancellables = Set<AnyCancellable>()
@@ -63,6 +67,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     var hotkeyMonitorActive: Bool {
         hotkeyMonitorMode.isActive
+    }
+
+    var canManageLaunchAtLogin: Bool {
+        launchAtLogin.isAvailable
     }
 
     var needsPermissionAttention: Bool {
@@ -80,12 +88,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         installLocalEscapeMonitor()
         loadModelsAndConfigureDictation()
         refreshPermissions()
+        refreshLaunchAtLoginStatus()
         observeSettings()
         statusBarController = StatusBarController(appDelegate: self)
-        openSettings()
+        if settings.hasCompletedOnboarding {
+            openSettings()
+        } else {
+            openOnboarding(forceStartAtAccess: false)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let onboardingWindow, onboardingWindow.isVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            onboardingWindow.makeKeyAndOrderFront(nil)
+            return true
+        }
         openSettings()
         return true
     }
@@ -135,6 +153,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             dictationController?.cancel()
         }
         hotkeyMonitor?.setPaused(isRecording)
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        let enabled = launchAtLogin.isEnabled
+        if launchAtLoginEnabled != enabled {
+            launchAtLoginEnabled = enabled
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        _ = launchAtLogin.setEnabled(enabled)
+        refreshLaunchAtLoginStatus()
+    }
+
+    func openOnboarding(forceStartAtAccess: Bool = false) {
+        refreshPermissions()
+        refreshLaunchAtLoginStatus()
+
+        let startStep: OnboardingStep = forceStartAtAccess
+            ? .access
+            : OnboardingFlow.initialStep(
+                permissions: permissionStatus,
+                hotkeyMonitorActive: hotkeyMonitorActive
+            )
+        let shouldAutoAdvance = !forceStartAtAccess || !OnboardingFlow.isAccessReady(
+            permissions: permissionStatus,
+            hotkeyMonitorActive: hotkeyMonitorActive
+        )
+
+        if let onboardingWindow, let onboardingSession {
+            onboardingSession.step = startStep
+            onboardingSession.autoAdvanceFromAccess = shouldAutoAdvance
+            NSApp.activate(ignoringOtherApps: true)
+            onboardingWindow.makeKeyAndOrderFront(nil)
+            updatePermissionRecoveryTimer()
+            return
+        }
+
+        let session = OnboardingSessionState(
+            step: startStep,
+            autoAdvanceFromAccess: shouldAutoAdvance
+        )
+        let rootView = OnboardingView(
+            appDelegate: self,
+            settings: settings,
+            session: session,
+            onFinish: { [weak self] in
+                self?.completeOnboardingAndClose()
+            }
+        )
+        let hostingController = NSHostingController(rootView: rootView)
+        let window = NSWindow(contentViewController: hostingController)
+        window.title = "yap"
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.setContentSize(NSSize(width: 480, height: 330))
+        window.center()
+
+        onboardingSession = session
+        onboardingWindow = window
+
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        updatePermissionRecoveryTimer()
+    }
+
+    func completeOnboardingAndClose() {
+        setRecordingShortcut(false)
+        settings.hasCompletedOnboarding = true
+        onboardingWindow?.orderOut(nil)
+        updatePermissionRecoveryTimer()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closedWindow = notification.object as? NSWindow,
+              closedWindow === onboardingWindow
+        else {
+            return
+        }
+        setRecordingShortcut(false)
+        if let session = onboardingSession {
+            let accessReady = OnboardingFlow.isAccessReady(
+                permissions: permissionStatus,
+                hotkeyMonitorActive: hotkeyMonitorActive
+            )
+            if OnboardingFlow.shouldCompleteOnWindowClose(step: session.step, accessReady: accessReady) {
+                settings.hasCompletedOnboarding = true
+            }
+        }
+        updatePermissionRecoveryTimer()
     }
 
     func refreshPermissions() {
@@ -339,14 +448,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func updatePermissionRecoveryTimer() {
-        if needsPermissionAttention && hotkeyDisabledReason == nil {
+        let onboardingVisible = onboardingWindow?.isVisible == true
+        if (needsPermissionAttention && hotkeyDisabledReason == nil) || onboardingVisible {
             guard permissionRecoveryTimer == nil else { return }
-            let timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.refreshPermissions()
                 }
             }
-            timer.tolerance = 0.25
+            timer.tolerance = 0.2
             permissionRecoveryTimer = timer
         } else {
             permissionRecoveryTimer?.invalidate()
@@ -366,6 +476,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         )
         openItem.target = self
         appMenu.addItem(openItem)
+        let onboardingItem = NSMenuItem(
+            title: "Run Setup Guide…",
+            action: #selector(handleOpenOnboardingMenuItem),
+            keyEquivalent: ""
+        )
+        onboardingItem.target = self
+        appMenu.addItem(onboardingItem)
         appMenu.addItem(.separator())
         appMenu.addItem(
             withTitle: "Quit yap",
@@ -395,6 +512,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
 
     @objc private func handleOpenSettingsMenuItem() {
         openSettings()
+    }
+
+    @objc private func handleOpenOnboardingMenuItem() {
+        openOnboarding(forceStartAtAccess: true)
     }
 
     private func handleDictationStateChange(_ newState: DictationState) {
