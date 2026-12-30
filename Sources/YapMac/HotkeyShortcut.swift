@@ -291,3 +291,79 @@ public struct HotkeyShortcut: Equatable, Hashable, Codable, Sendable {
         }
     }
 }
+
+public enum ShortcutCaptureOutcome: Equatable, Sendable {
+    case waiting
+    case preview(String)
+    case captured(HotkeyShortcut)
+    case rejected(String)
+    case cancelled
+}
+
+public struct ShortcutCaptureSession: Sendable {
+    private var candidateModifierKeyCode: Int?
+    private var hadMultipleModifiers = false
+    private var consumedKeyDown = false
+
+    public init() {}
+
+    public mutating func reset() {
+        candidateModifierKeyCode = nil
+        hadMultipleModifiers = false
+        consumedKeyDown = false
+    }
+
+    public mutating func handleFlagsChanged(
+        keyCode: Int,
+        modifiers: HotkeyModifiers
+    ) -> ShortcutCaptureOutcome {
+        if modifiers.isEmpty {
+            defer { reset() }
+            if !consumedKeyDown,
+               !hadMultipleModifiers,
+               let candidateKeyCode = candidateModifierKeyCode,
+               let shortcut = HotkeyShortcut.modifier(keyCode: candidateKeyCode)
+            {
+                return .captured(shortcut)
+            }
+            return .waiting
+        }
+
+        let modifierCount = modifiers.symbols.count
+        if modifierCount > 1 {
+            hadMultipleModifiers = true
+            candidateModifierKeyCode = nil
+            return .preview(modifiers.symbols.joined(separator: " "))
+        }
+
+        if !hadMultipleModifiers,
+           HotkeyShortcut.allowedSingleModifierKeyCodes.contains(keyCode),
+           let candidate = HotkeyShortcut.modifier(keyCode: keyCode)
+        {
+            candidateModifierKeyCode = keyCode
+            return .preview(candidate.shortLabel)
+        }
+
+        return .preview(modifiers.symbols.joined(separator: " "))
+    }
+
+    public mutating func handleKeyDown(
+        keyCode: Int,
+        modifiers: HotkeyModifiers
+    ) -> ShortcutCaptureOutcome {
+        if keyCode == kVK_Escape {
+            reset()
+            return .cancelled
+        }
+
+        consumedKeyDown = true
+        candidateModifierKeyCode = nil
+
+        if let shortcut = HotkeyShortcut.keyCombo(keyCode: keyCode, modifiers: modifiers) {
+            reset()
+            return .captured(shortcut)
+        }
+
+        return .rejected("Use a modifier, combo, or F-key")
+    }
+}

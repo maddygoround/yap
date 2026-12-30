@@ -73,4 +73,50 @@ struct HotkeyShortcutTests {
         #expect(reloaded.shortcut == custom)
         #expect(reloaded.shortcutSummary == "Hold ⌃ Space")
     }
+
+    @Test
+    func shortcutCaptureSessionRecordsSingleModifierChordFunctionKeyAndRejectsBareLetters() throws {
+        var session = ShortcutCaptureSession()
+
+        // Tap single Right Shift -> previews while held, captures on release
+        #expect(session.handleFlagsChanged(keyCode: kVK_RightShift, modifiers: [.shift]) == .preview("Right ⇧"))
+        #expect(session.handleFlagsChanged(keyCode: kVK_RightShift, modifiers: [])
+            == .captured(try #require(HotkeyShortcut.modifier(keyCode: kVK_RightShift))))
+
+        // Tap Fn -> captures Fn
+        session.reset()
+        #expect(session.handleFlagsChanged(keyCode: kVK_Function, modifiers: [.function]) == .preview("Fn"))
+        #expect(session.handleFlagsChanged(keyCode: kVK_Function, modifiers: [])
+            == .captured(try #require(HotkeyShortcut.modifier(keyCode: kVK_Function))))
+
+        // Hold Option + press Space -> captures chord immediately on keyDown
+        session.reset()
+        #expect(session.handleFlagsChanged(keyCode: kVK_Option, modifiers: [.option]) == .preview("Left ⌥"))
+        #expect(session.handleKeyDown(keyCode: kVK_Space, modifiers: [.option])
+            == .captured(try #require(HotkeyShortcut.keyCombo(keyCode: kVK_Space, modifiers: [.option]))))
+
+        // Bare F5 -> captures immediately
+        session.reset()
+        #expect(session.handleKeyDown(keyCode: kVK_F5, modifiers: [])
+            == .captured(try #require(HotkeyShortcut.keyCombo(keyCode: kVK_F5, modifiers: []))))
+
+        // Bare letter A -> rejected safely
+        session.reset()
+        if case .rejected = session.handleKeyDown(keyCode: kVK_ANSI_A, modifiers: []) {
+            // expected
+        } else {
+            Issue.record("Expected bare letter A to be rejected")
+        }
+
+        // Escape -> cancels recording
+        session.reset()
+        #expect(session.handleKeyDown(keyCode: kVK_Escape, modifiers: []) == .cancelled)
+
+        // Holding two modifiers and releasing without a key resets cleanly without capturing half a chord
+        session.reset()
+        #expect(session.handleFlagsChanged(keyCode: kVK_Command, modifiers: [.command]) == .preview("Left ⌘"))
+        #expect(session.handleFlagsChanged(keyCode: kVK_Shift, modifiers: [.command, .shift]) == .preview("⇧ ⌘"))
+        #expect(session.handleFlagsChanged(keyCode: kVK_Shift, modifiers: [.command]) == .preview("⌘"))
+        #expect(session.handleFlagsChanged(keyCode: kVK_Command, modifiers: []) == .waiting)
+    }
 }
