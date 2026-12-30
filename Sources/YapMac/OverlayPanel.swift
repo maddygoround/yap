@@ -248,8 +248,12 @@ public final class OverlayPanel: NSPanel {
             frame = NSRect(origin: self.frame.origin, size: size)
         }
 
-        setFrame(frame, display: true)
-        orderFrontRegardless()
+        if self.frame != frame {
+            setFrame(frame, display: true)
+        }
+        if !isVisible {
+            orderFrontRegardless()
+        }
     }
 
     private static func screenContainingMouse() -> NSScreen? {

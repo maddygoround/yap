@@ -114,6 +114,7 @@ public final class TextInserter: TextInserting {
     private let pasteboard: any PasteboardAccessing
     private let keyPoster: any PasteKeyPosting
     private let restoreDelayNanoseconds: UInt64
+    private var inFlightInsert: Task<Void, Never>?
 
     public init(
         pasteboard: any PasteboardAccessing = SystemPasteboard(),
@@ -126,6 +127,26 @@ public final class TextInserter: TextInserting {
     }
 
     public func insert(_ text: String) async throws {
+        let previousInsert = inFlightInsert
+        let task = Task<Void, Error> { @MainActor [self] in
+            if let previousInsert {
+                await previousInsert.value
+            }
+            try await self.performInsert(text)
+        }
+        let tail = Task<Void, Never> { @MainActor in
+            _ = try? await task.value
+        }
+        inFlightInsert = tail
+        defer {
+            if inFlightInsert == tail {
+                inFlightInsert = nil
+            }
+        }
+        try await task.value
+    }
+
+    private func performInsert(_ text: String) async throws {
         let previousSnapshot = pasteboard.snapshot()
         pasteboard.writeString(text)
         let writtenChangeCount = pasteboard.changeCount

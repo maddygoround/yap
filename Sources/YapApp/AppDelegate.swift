@@ -88,17 +88,6 @@ private final class ServerLifecycleBox: @unchecked Sendable {
     }
 }
 
-private extension DictationState {
-    var isActiveSession: Bool {
-        switch self {
-        case .listening, .finalizing:
-            return true
-        case .idle, .cancelled, .error:
-            return false
-        }
-    }
-}
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     let settings = AppSettings()
@@ -125,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     private var dictationController: DictationController?
     private var statusBarController: StatusBarController?
     private var settingsWindow: NSWindow?
+    private var permissionRecoveryTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
 
     private var activeSessionLanguage: String = AppSettings.defaultLanguage
@@ -138,10 +128,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         models != nil
     }
 
+    var needsPermissionAttention: Bool {
+        models != nil && (
+            !hotkeyMonitorActive
+                || !permissionStatus.accessibilityGranted
+                || !permissionStatus.microphoneGranted
+        )
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        refreshPermissions()
+        installMainMenu()
         loadModelsAndConfigureDictation()
+        refreshPermissions()
         observeSettings()
         statusBarController = StatusBarController(appDelegate: self)
 
@@ -156,6 +155,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        permissionRecoveryTimer?.invalidate()
+        permissionRecoveryTimer = nil
         hotkeyMonitor?.stop()
         overlayPanel.orderOut(nil)
         serverTransitionTask?.cancel()
@@ -208,6 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         if permissionStatus.accessibilityGranted {
             ensureHotkeyMonitorRunning()
         }
+        updatePermissionRecoveryTimer()
     }
 
     func requestMicrophonePermission() {
@@ -289,7 +291,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                 preset: settings.hotkey,
                 triggerMode: settings.triggerMode,
                 onAction: { [weak self] action in
-                    self?.dictationController?.handle(action)
+                    guard let self, let controller = self.dictationController else { return }
+                    self.hotkeyMonitor?.dispatch(action, to: controller)
                 }
             )
             self.hotkeyMonitor = monitor
@@ -307,6 +310,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             return
         }
         hotkeyMonitorActive = hotkeyMonitor.start()
+    }
+
+    private func updatePermissionRecoveryTimer() {
+        if needsPermissionAttention {
+            guard permissionRecoveryTimer == nil else { return }
+            let timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshPermissions()
+                }
+            }
+            timer.tolerance = 0.25
+            permissionRecoveryTimer = timer
+        } else {
+            permissionRecoveryTimer?.invalidate()
+            permissionRecoveryTimer = nil
+        }
+    }
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(
+            withTitle: "Quit yap",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     private func handleDictationStateChange(_ newState: DictationState) {
@@ -330,6 +380,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func observeSettings() {
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                self?.refreshPermissions()
+            }
+            .store(in: &cancellables)
+
         settings.$language
             .removeDuplicates()
             .sink { [weak self] newLanguage in

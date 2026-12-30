@@ -9,6 +9,15 @@ public enum DictationState: Equatable, Sendable {
     case finalizing
     case cancelled(reason: String)
     case error(message: String)
+
+    public var isActiveSession: Bool {
+        switch self {
+        case .listening, .finalizing:
+            return true
+        case .idle, .cancelled, .error:
+            return false
+        }
+    }
 }
 
 public protocol DictationSessioning: Sendable {
@@ -193,15 +202,17 @@ public final class DictationController: ObservableObject {
 
         let queue = sessionQueue
         let onSnapshot: @Sendable (String, String, Float) -> Void = { [weak self] committed, partial, audioLevel in
-            Task { @MainActor in
-                guard let self,
-                      self.activeSession?.id == session.id,
-                      !session.isCancelled(),
-                      case .listening = self.state
-                else {
-                    return
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.activeSession?.id == session.id,
+                          !session.isCancelled(),
+                          case .listening = self.state
+                    else {
+                        return
+                    }
+                    self.setState(.listening(committedText: committed, partialText: partial, audioLevel: audioLevel))
                 }
-                self.setState(.listening(committedText: committed, partialText: partial, audioLevel: audioLevel))
             }
         }
         do {

@@ -259,6 +259,13 @@ public final class HotkeyMonitor {
         _ = stateMachine.handle(.sessionEndedExternally)
     }
 
+    public func dispatch(_ action: HotkeyAction, to controller: DictationController) {
+        controller.handle(action)
+        if action == .start && !controller.state.isActiveSession {
+            notifySessionEndedExternally()
+        }
+    }
+
     func handleEvent(type: CGEventType, keyCode: Int, flags: CGEventFlags) -> Bool {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:

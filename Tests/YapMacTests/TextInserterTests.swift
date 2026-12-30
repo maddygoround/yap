@@ -29,6 +29,7 @@ private final class FakePasteboard: PasteboardAccessing, @unchecked Sendable {
     private var _restoreCallCount = 0
     private var _writtenStrings: [String] = []
     private var _lastRestoredSnapshot: [[NSPasteboard.PasteboardType: Data]]?
+    private var _timeline: [String] = []
 
     init(initialItems: [[NSPasteboard.PasteboardType: Data]]) {
         self._items = initialItems
@@ -54,6 +55,14 @@ private final class FakePasteboard: PasteboardAccessing, @unchecked Sendable {
         lock.withLock { _lastRestoredSnapshot }
     }
 
+    var timeline: [String] {
+        lock.withLock { _timeline }
+    }
+
+    func recordEvent(_ event: String) {
+        lock.withLock { _timeline.append(event) }
+    }
+
     func snapshot() -> [[NSPasteboard.PasteboardType: Data]] {
         lock.withLock { _items }
     }
@@ -62,6 +71,7 @@ private final class FakePasteboard: PasteboardAccessing, @unchecked Sendable {
         lock.withLock {
             _changeCount += 1
             _writtenStrings.append(text)
+            _timeline.append("write:\(text)")
             _items = [[.string: Data(text.utf8)]]
         }
     }
@@ -71,6 +81,8 @@ private final class FakePasteboard: PasteboardAccessing, @unchecked Sendable {
             _changeCount += 1
             _restoreCallCount += 1
             _lastRestoredSnapshot = snapshot
+            let restoredText = snapshot.first?[.string].flatMap { String(data: $0, encoding: .utf8) } ?? "<empty>"
+            _timeline.append("restore:\(restoredText)")
             _items = snapshot
         }
     }
@@ -197,6 +209,59 @@ struct TextInserterTests {
 
         #expect(pasteboard.restoreCallCount == 1)
         #expect(pasteboard.items.isEmpty)
+    }
+
+    @Test @MainActor
+    func overlappingInsertsSerializeInOrderAndRestoreOriginalClipboard() async throws {
+        let originalItems: [[NSPasteboard.PasteboardType: Data]] = [
+            [.string: Data("user original clipboard".utf8)],
+        ]
+        let pasteboard = FakePasteboard(initialItems: originalItems)
+        let firstPosted = AsyncStream<Void>.makeStream()
+        let poster = FakePasteKeyPoster {
+            let current = pasteboard.items.first?[.string].flatMap { String(data: $0, encoding: .utf8) } ?? "<empty>"
+            pasteboard.recordEvent("post:\(current)")
+            if current == "first transcript" {
+                firstPosted.continuation.yield()
+                firstPosted.continuation.finish()
+            }
+        }
+        let inserter = TextInserter(
+            pasteboard: pasteboard,
+            keyPoster: poster,
+            restoreDelayNanoseconds: 60_000_000
+        )
+
+        let firstInsert = Task { @MainActor in
+            try await inserter.insert("first transcript")
+        }
+
+        var iterator = firstPosted.stream.makeAsyncIterator()
+        await iterator.next()
+
+        #expect(pasteboard.restoreCallCount == 0)
+        #expect(pasteboard.items == [[.string: Data("first transcript".utf8)]])
+
+        let secondInsert = Task { @MainActor in
+            try await inserter.insert("second transcript")
+        }
+
+        try await firstInsert.value
+        try await secondInsert.value
+
+        #expect(poster.postCount == 2)
+        #expect(pasteboard.writtenStrings == ["first transcript", "second transcript"])
+        #expect(pasteboard.timeline == [
+            "write:first transcript",
+            "post:first transcript",
+            "restore:user original clipboard",
+            "write:second transcript",
+            "post:second transcript",
+            "restore:user original clipboard",
+        ])
+        #expect(pasteboard.restoreCallCount == 2)
+        #expect(pasteboard.items == originalItems)
+        #expect(pasteboard.lastRestoredSnapshot == originalItems)
     }
 
     @Test

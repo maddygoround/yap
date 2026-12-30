@@ -1,7 +1,10 @@
+import ApplicationServices
+import Carbon.HIToolbox
 import Foundation
+import IOKit.hidsystem
 import Testing
 import YapEngine
-import YapMac
+@testable import YapMac
 
 private struct FakePermissions: PermissionChecking {
     let currentStatus: PermissionStatus
@@ -353,5 +356,68 @@ struct DictationControllerTests {
 
         #expect(controller.state == .listening(committedText: "", partialText: "", audioLevel: 0))
         #expect(audio.startCount == 2)
+    }
+
+    @Test @MainActor
+    func toggleStartFailureResetsHotkeyMonitorAndDoesNotSwallowEscape() {
+        @MainActor
+        final class MonitorBox {
+            var monitor: HotkeyMonitor?
+        }
+
+        let failingController = DictationController(
+            permissions: FakePermissions(currentStatus: PermissionStatus(microphoneGranted: false, accessibilityGranted: true)),
+            audioCapture: FakeAudioCapture(),
+            textInserter: FakeTextInserter(),
+            sessionFactory: { FakeDictationSession() },
+            transientResetDelayNanoseconds: 10_000_000
+        )
+        let failingBox = MonitorBox()
+        var failingActions: [HotkeyAction] = []
+        let failingMonitor = HotkeyMonitor(
+            preset: .rightOption,
+            triggerMode: .toggle,
+            onAction: { action in
+                failingActions.append(action)
+                failingBox.monitor?.dispatch(action, to: failingController)
+            }
+        )
+        failingBox.monitor = failingMonitor
+
+        let rightAlt = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | UInt64(NX_DEVICERALTKEYMASK))
+        #expect(failingMonitor.handleEvent(type: .flagsChanged, keyCode: kVK_RightOption, flags: rightAlt) == false)
+        #expect(failingMonitor.handleEvent(type: .flagsChanged, keyCode: kVK_RightOption, flags: []) == false)
+        #expect(failingActions == [.start])
+        guard case .error = failingController.state else {
+            Issue.record("Expected .error after failed start, got \(failingController.state)")
+            return
+        }
+        #expect(failingMonitor.handleEvent(type: .keyDown, keyCode: kVK_Escape, flags: []) == false)
+        #expect(failingActions == [.start])
+
+        let activeController = DictationController(
+            permissions: FakePermissions(currentStatus: PermissionStatus(microphoneGranted: true, accessibilityGranted: true)),
+            audioCapture: FakeAudioCapture(),
+            textInserter: FakeTextInserter(),
+            sessionFactory: { FakeDictationSession() },
+            transientResetDelayNanoseconds: 10_000_000
+        )
+        let activeBox = MonitorBox()
+        var activeActions: [HotkeyAction] = []
+        let activeMonitor = HotkeyMonitor(
+            preset: .rightOption,
+            triggerMode: .toggle,
+            onAction: { action in
+                activeActions.append(action)
+                activeBox.monitor?.dispatch(action, to: activeController)
+            }
+        )
+        activeBox.monitor = activeMonitor
+
+        #expect(activeMonitor.handleEvent(type: .flagsChanged, keyCode: kVK_RightOption, flags: rightAlt) == false)
+        #expect(activeMonitor.handleEvent(type: .flagsChanged, keyCode: kVK_RightOption, flags: []) == false)
+        #expect(activeController.state.isActiveSession)
+        #expect(activeMonitor.handleEvent(type: .keyDown, keyCode: kVK_Escape, flags: []) == true)
+        #expect(activeActions == [.start, .cancel(swallowKey: true)])
     }
 }

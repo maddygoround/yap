@@ -23,6 +23,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        appDelegate.refreshPermissions()
         rebuildMenu()
     }
 
@@ -62,6 +63,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         appDelegate.$modelLoadError
             .sink { [weak self] _ in self?.updateBadge() }
             .store(in: &cancellables)
+        appDelegate.$permissionStatus
+            .sink { [weak self] _ in self?.updateBadge() }
+            .store(in: &cancellables)
+        appDelegate.$hotkeyMonitorActive
+            .sink { [weak self] _ in self?.updateBadge() }
+            .store(in: &cancellables)
     }
 
     private func updateBadge() {
@@ -70,7 +77,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         case .listening, .finalizing:
             color = .systemRed
         case .idle, .cancelled, .error:
-            if appDelegate.modelLoadError != nil || appDelegate.serverError != nil {
+            if appDelegate.modelLoadError != nil || appDelegate.serverError != nil || appDelegate.needsPermissionAttention {
                 color = .systemOrange
             } else if case .running = appDelegate.serverStatus {
                 color = .systemGreen
@@ -150,6 +157,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         case .error(let message):
             return message
         case .idle:
+            if appDelegate.needsPermissionAttention {
+                return "Permissions needed — open Settings"
+            }
             return "Ready · \(appDelegate.settings.language) · Offline"
         }
     }
