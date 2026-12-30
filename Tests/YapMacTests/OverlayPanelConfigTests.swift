@@ -1,6 +1,6 @@
 import AppKit
 import Testing
-import YapMac
+@testable import YapMac
 
 @Suite
 struct OverlayPanelConfigTests {
@@ -52,7 +52,7 @@ struct OverlayPanelConfigTests {
     }
 
     @Test @MainActor
-    func detachedControlsListeningKeepsStableFrameWithoutTextResizeChurn() {
+    func whisperRibbonListeningIsCompactAndKeepsStableFrameWithoutTextResizeChurn() {
         _ = NSApplication.shared
         let panel = OverlayPanel.makePanel()
         defer { panel.orderOut(nil) }
@@ -62,15 +62,19 @@ struct OverlayPanelConfigTests {
         panel.onStop = { stopped = true }
         panel.onCancel = { cancelled = true }
 
-        #expect(OverlayPanel.waveformBarCount == 7)
-
         panel.update(
             state: .listening(committedText: "", partialText: "", audioLevel: 0.05),
             language: "en",
             shortcutHint: "Release Right ⌥"
         )
         let initialFrame = panel.frame
+        #expect(initialFrame.height == OverlayPanel.compactHeight)
+        #expect(OverlayPanel.compactHeight == 30)
+        #expect(initialFrame.width <= 150)
 
+        panel.pushAudioTelemetry(VoiceTelemetry(frames: [
+            VoiceFrame(level: 0.72, pitchHz: 240, normalizedPitch: 0.68, pitchConfidence: 0.9, duration: 0.02),
+        ]))
         panel.update(
             state: .listening(
                 committedText: "A much longer sentence that used to widen the overlay capsule",
@@ -98,17 +102,27 @@ struct OverlayPanelConfigTests {
     }
 
     @Test
-    func waveformBarHeightReactsClearlyToTypicalSpeechRMS() {
-        let resting = OverlayPanel.waveformBarHeight(for: 0.0, multiplier: 1.0)
-        let speech = OverlayPanel.waveformBarHeight(for: 0.08, multiplier: 1.0)
-        let loud = OverlayPanel.waveformBarHeight(for: 1.0, multiplier: 1.0)
+    func ribbonAmplitudeAndWaveCyclesReactToLoudnessAndPitch() {
+        let resting = OverlayPanel.ribbonPeakAmplitude(forNormalizedLevel: 0.0)
+        let quietSpeech = OverlayPanel.ribbonPeakAmplitude(forNormalizedLevel: 0.4)
+        let loudSpeech = OverlayPanel.ribbonPeakAmplitude(forNormalizedLevel: 1.0)
 
-        #expect(resting == OverlayPanel.waveformRestingBarHeight)
-        #expect(OverlayPanel.waveformBarHeight(for: -0.2, multiplier: 1.0) == OverlayPanel.waveformRestingBarHeight)
-        #expect(OverlayPanel.waveformBarHeight(for: .nan, multiplier: 1.0) == OverlayPanel.waveformRestingBarHeight)
-        #expect(speech > resting + 6.0)
-        #expect(speech < OverlayPanel.waveformMaxBarHeight)
-        #expect(loud == OverlayPanel.waveformMaxBarHeight)
+        #expect(resting == OverlayPanel.ribbonRestingAmplitude)
+        #expect(OverlayPanel.ribbonPeakAmplitude(forNormalizedLevel: -0.5) == resting)
+        #expect(OverlayPanel.ribbonPeakAmplitude(forNormalizedLevel: .nan) == resting)
+        #expect(quietSpeech > resting + 3.0)
+        #expect(loudSpeech > quietSpeech)
+        #expect(loudSpeech <= OverlayPanel.ribbonMaxAmplitude)
+
+        let lowPitchCycles = OverlayPanel.ribbonWaveCycles(forNormalizedPitch: 0.15)
+        let midPitchCycles = OverlayPanel.ribbonWaveCycles(forNormalizedPitch: 0.50)
+        let highPitchCycles = OverlayPanel.ribbonWaveCycles(forNormalizedPitch: 0.90)
+        let nanPitchCycles = OverlayPanel.ribbonWaveCycles(forNormalizedPitch: .nan)
+
+        #expect(lowPitchCycles < midPitchCycles)
+        #expect(midPitchCycles < highPitchCycles)
+        #expect(highPitchCycles - lowPitchCycles > 2.0)
+        #expect(nanPitchCycles == midPitchCycles)
     }
 
     @Test @MainActor
@@ -137,5 +151,67 @@ struct OverlayPanelConfigTests {
         for view in visualEffects {
             #expect(view.acceptsFirstMouse(for: nil) == true)
         }
+    }
+
+    @Test @MainActor
+    func whisperRibbonMotionStateTracksLoudnessPitchAndDecaysOnSilence() {
+        let motion = WhisperRibbonMotionState()
+        let baseTime = 100.0
+
+        // Low pitch voice frames
+        motion.enqueue(
+            VoiceTelemetry(frames: [
+                VoiceFrame(level: 0.80, pitchHz: 105, normalizedPitch: 0.20, pitchConfidence: 0.92, duration: 0.02),
+                VoiceFrame(level: 0.82, pitchHz: 105, normalizedPitch: 0.20, pitchConfidence: 0.92, duration: 0.02),
+                VoiceFrame(level: 0.80, pitchHz: 105, normalizedPitch: 0.20, pitchConfidence: 0.92, duration: 0.02),
+            ]),
+            now: baseTime
+        )
+        var t = baseTime
+        for _ in 0..<6 {
+            t += 0.016
+            motion.step(now: t)
+        }
+        let lowLevel = motion.smoothedLevel
+        let lowPitch = motion.smoothedPitch
+        let phaseBeforeLowStep = motion.primaryPhase
+        motion.step(now: t + 0.016)
+        let lowPhaseDelta = motion.primaryPhase - phaseBeforeLowStep
+        t += 0.016
+
+        #expect(lowLevel > 0.60)
+        #expect(lowPitch < 0.35)
+
+        // High pitch voice frames at similar loudness -> higher pitch and faster phase flow
+        motion.enqueue(
+            VoiceTelemetry(frames: [
+                VoiceFrame(level: 0.80, pitchHz: 320, normalizedPitch: 0.87, pitchConfidence: 0.95, duration: 0.02),
+                VoiceFrame(level: 0.82, pitchHz: 320, normalizedPitch: 0.87, pitchConfidence: 0.95, duration: 0.02),
+                VoiceFrame(level: 0.80, pitchHz: 320, normalizedPitch: 0.87, pitchConfidence: 0.95, duration: 0.02),
+                VoiceFrame(level: 0.80, pitchHz: 320, normalizedPitch: 0.87, pitchConfidence: 0.95, duration: 0.02),
+                VoiceFrame(level: 0.80, pitchHz: 320, normalizedPitch: 0.87, pitchConfidence: 0.95, duration: 0.02),
+            ]),
+            now: t
+        )
+        for _ in 0..<10 {
+            t += 0.016
+            motion.step(now: t)
+        }
+        let highPitch = motion.smoothedPitch
+        let phaseBeforeHighStep = motion.primaryPhase
+        motion.step(now: t + 0.016)
+        let highPhaseDelta = motion.primaryPhase - phaseBeforeHighStep
+        t += 0.016
+
+        #expect(highPitch > 0.70)
+        #expect(highPitch > lowPitch + 0.35)
+        #expect(highPhaseDelta > lowPhaseDelta * 1.2)
+
+        // Silence timeout decays smoothed level back near rest
+        for _ in 0..<30 {
+            t += 0.02
+            motion.step(now: t)
+        }
+        #expect(motion.smoothedLevel < 0.10)
     }
 }
