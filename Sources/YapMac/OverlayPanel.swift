@@ -3,6 +3,42 @@ import Combine
 import QuartzCore
 import SwiftUI
 
+public struct HarmonicSilkWeights: Equatable, Sendable {
+    public let low: Double
+    public let mid: Double
+    public let high: Double
+
+    public init(low: Double, mid: Double, high: Double) {
+        self.low = low
+        self.mid = mid
+        self.high = high
+    }
+}
+
+private struct CriticallyDampedSpring {
+    var value: Double
+    var velocity: Double = 0
+
+    mutating func reset(to newValue: Double) {
+        value = newValue
+        velocity = 0
+    }
+
+    @discardableResult
+    mutating func step(target: Double, omega: Double, dt: Double) -> Double {
+        let f = 1.0 + (2.0 * dt * omega)
+        let oo = omega * omega
+        let hoo = dt * oo
+        let hhoo = dt * hoo
+        let detInv = 1.0 / (f + hhoo)
+        let nextValue = (f * value + dt * velocity + hhoo * target) * detInv
+        let nextVelocity = (velocity + hoo * (target - value)) * detInv
+        value = nextValue
+        velocity = nextVelocity
+        return value
+    }
+}
+
 private final class NonActivatingVisualEffectView: NSVisualEffectView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
@@ -35,50 +71,66 @@ private final class NonActivatingHostingView<Content: View>: NSHostingView<Conte
 }
 
 @MainActor
-final class WhisperRibbonMotionState {
-    private static let maxQueuedFrames = 6
-    private static let trailSlotCount = 24
-    private static let staleSilenceTimeout: Double = 0.22
+private final class DisplayLinkProxy: NSObject {
+    weak var owner: NSView?
+    private let onTick: @MainActor (CADisplayLink) -> Void
 
-    private var queue: [VoiceFrame] = []
+    init(owner: NSView, onTick: @escaping @MainActor (CADisplayLink) -> Void) {
+        self.owner = owner
+        self.onTick = onTick
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard owner != nil else {
+            link.invalidate()
+            return
+        }
+        onTick(link)
+    }
+}
+
+@MainActor
+final class WhisperRibbonMotionState {
+    // Calibrated Model 1 — Harmonic Silk parameters:
+    // smooth = 0.35, syllable contrast = 1.20 (in VoiceAnalyzer), tone = 1.0, wave drift speed = 1.5
+    private static let smoothness: Double = 0.35
+    private static let waveDriftSpeed: Double = 1.5
+    private static let omegaBase: Double = 44.0 * pow(0.15, smoothness)
+    private static let omegaAttack: Double = omegaBase * 1.35
+    private static let omegaRelease: Double = omegaBase * 0.72
+    private static let omegaPitch: Double = max(6.0, omegaBase * 0.65)
+    private static let staleSilenceTimeout: Double = 0.16
+
     private var currentTarget: VoiceFrame = .silent
-    private var frameTimeRemaining: Double = 0
     private var lastTickTime: Double?
     private var lastTelemetryTime: Double = 0
-    private var trailElapsed: Double = 0
+    private var energySpring = CriticallyDampedSpring(value: 0)
+    private var pitchSpring = CriticallyDampedSpring(value: 0.5)
 
-    private(set) var smoothedLevel: Double = 0
-    private(set) var smoothedPitch: Double = 0.48
-    private(set) var smoothedConfidence: Double = 0
-    private(set) var primaryPhase: Double = 0
-    private(set) var secondaryPhase: Double = 1.15
-    private(set) var energyTrail: [Double] = Array(repeating: 0, count: trailSlotCount)
+    var smoothedLevel: Double {
+        min(max(energySpring.value, 0), 1)
+    }
+
+    var smoothedPitch: Double {
+        min(max(pitchSpring.value, 0), 1)
+    }
+
+    private(set) var phaseSlow: Double = 0
+    private(set) var phaseMed: Double = 1.2
+    private(set) var phaseFast: Double = 2.4
 
     func reset() {
-        queue.removeAll(keepingCapacity: true)
         currentTarget = .silent
-        frameTimeRemaining = 0
         lastTickTime = nil
         lastTelemetryTime = 0
-        trailElapsed = 0
-        smoothedLevel = 0
-        smoothedPitch = 0.48
-        smoothedConfidence = 0
-        energyTrail = Array(repeating: 0, count: Self.trailSlotCount)
+        energySpring.reset(to: 0)
+        pitchSpring.reset(to: 0.5)
     }
 
     func enqueue(_ telemetry: VoiceTelemetry, now: Double = CACurrentMediaTime()) {
-        guard !telemetry.frames.isEmpty else { return }
+        guard let latest = telemetry.frames.last else { return }
         lastTelemetryTime = now
-        queue.append(contentsOf: telemetry.frames)
-        if queue.count > Self.maxQueuedFrames {
-            queue.removeFirst(queue.count - Self.maxQueuedFrames)
-        }
-        if frameTimeRemaining <= 0, let first = queue.first {
-            queue.removeFirst()
-            currentTarget = first
-            frameTimeRemaining = max(0.012, first.duration)
-        }
+        currentTarget = latest
     }
 
     func step(now: Double = CACurrentMediaTime()) {
@@ -86,65 +138,346 @@ final class WhisperRibbonMotionState {
         if let lastTickTime {
             dt = min(max(now - lastTickTime, 1.0 / 240.0), 0.05)
         } else {
-            dt = 1.0 / 60.0
+            dt = 1.0 / 120.0
         }
         lastTickTime = now
 
-        frameTimeRemaining -= dt
-        while frameTimeRemaining <= 0, !queue.isEmpty {
-            currentTarget = queue.removeFirst()
-            frameTimeRemaining += max(0.012, currentTarget.duration)
-        }
-
         let targetLevel: Double
-        if queue.isEmpty && lastTelemetryTime > 0 && (now - lastTelemetryTime) > Self.staleSilenceTimeout {
+        if lastTelemetryTime > 0 && (now - lastTelemetryTime) > Self.staleSilenceTimeout {
             targetLevel = 0
         } else {
             targetLevel = Double(min(max(currentTarget.level, 0), 1))
         }
 
-        let levelTau = targetLevel > smoothedLevel ? 0.026 : 0.115
-        let levelAlpha = 1.0 - exp(-dt / levelTau)
-        smoothedLevel += (targetLevel - smoothedLevel) * levelAlpha
+        let energyOmega = targetLevel > energySpring.value ? Self.omegaAttack : Self.omegaRelease
+        energySpring.step(target: targetLevel, omega: energyOmega, dt: dt)
 
-        let targetConfidence = targetLevel > 0.04 ? Double(min(max(currentTarget.pitchConfidence, 0), 1)) : 0
-        let confidenceAlpha = 1.0 - exp(-dt / 0.065)
-        smoothedConfidence += (targetConfidence - smoothedConfidence) * confidenceAlpha
-
-        if targetLevel > 0.04, currentTarget.pitchConfidence > 0.20 {
+        if targetLevel > 0.04, currentTarget.pitchConfidence > 0.25 {
             let targetPitch = Double(min(max(currentTarget.normalizedPitch, 0), 1))
-            let pitchAlpha = (1.0 - exp(-dt / 0.055)) * Double(currentTarget.pitchConfidence)
-            smoothedPitch += (targetPitch - smoothedPitch) * pitchAlpha
+            pitchSpring.step(target: targetPitch, omega: Self.omegaPitch, dt: dt)
         }
 
-        let angularSpeed = 2.0 + (smoothedLevel * 5.2) + (smoothedPitch * 7.2)
-        primaryPhase += angularSpeed * dt
-        secondaryPhase += (angularSpeed * 0.74) * dt
+        let lvl = smoothedLevel
+        let pitch = smoothedPitch
+        let flow = Self.waveDriftSpeed
+        phaseSlow += (0.8 + (lvl * 2.8)) * flow * dt
+        phaseMed += (1.2 + (lvl * 3.6)) * flow * dt
+        phaseFast += (1.7 + (lvl * 4.5) + (pitch * 1.6)) * flow * dt
+
         let phaseWrap = Double.pi * 2000.0
-        if primaryPhase > phaseWrap {
-            primaryPhase.formTruncatingRemainder(dividingBy: Double.pi * 2.0)
+        if phaseSlow > phaseWrap {
+            phaseSlow.formTruncatingRemainder(dividingBy: Double.pi * 2.0)
         }
-        if secondaryPhase > phaseWrap {
-            secondaryPhase.formTruncatingRemainder(dividingBy: Double.pi * 2.0)
+        if phaseMed > phaseWrap {
+            phaseMed.formTruncatingRemainder(dividingBy: Double.pi * 2.0)
         }
-
-        trailElapsed += dt
-        while trailElapsed >= 0.016 {
-            trailElapsed -= 0.016
-            energyTrail.removeLast()
-            energyTrail.insert(smoothedLevel, at: 0)
+        if phaseFast > phaseWrap {
+            phaseFast.formTruncatingRemainder(dividingBy: Double.pi * 2.0)
         }
     }
+}
 
-    func trailEnergy(at normalizedX: Double) -> Double {
-        guard energyTrail.count > 1 else { return smoothedLevel }
-        // Mirror energy outward from center so syllables bloom organically across the ribbon
-        let distanceFromCenter = abs(normalizedX - 0.5) * 2.0
-        let position = min(max(distanceFromCenter, 0), 1) * Double(energyTrail.count - 1)
-        let lowIndex = Int(position)
-        let highIndex = min(lowIndex + 1, energyTrail.count - 1)
-        let fraction = position - Double(lowIndex)
-        return energyTrail[lowIndex] * (1.0 - fraction) + energyTrail[highIndex] * fraction
+@MainActor
+final class HarmonicSilkRibbonNSView: NSView {
+    private let motion: WhisperRibbonMotionState
+    private var displayLink: CADisplayLink?
+    private let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+    init(motion: WhisperRibbonMotionState) {
+        self.motion = motion
+        super.init(frame: NSRect(x: 0, y: 0, width: OverlayPanel.ribbonWidth, height: OverlayPanel.ribbonHeight))
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
+    override var isOpaque: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        stopDisplayLink()
+        guard window != nil else { return }
+
+        let proxy = DisplayLinkProxy(owner: self) { [weak self] link in
+            guard let self else {
+                link.invalidate()
+                return
+            }
+            self.motion.step(now: CACurrentMediaTime())
+            self.needsDisplay = true
+        }
+        let link = displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+        let width = bounds.width
+        let height = bounds.height
+        guard width > 4, height > 4 else { return }
+
+        cg.clear(bounds)
+        cg.setAllowsAntialiasing(true)
+        cg.setShouldAntialias(true)
+
+        let midY = height * 0.5
+        let maxAmp = min(OverlayPanel.ribbonMaxAmplitude, height * 0.43)
+        let lvl = motion.smoothedLevel
+        let pitch = motion.smoothedPitch
+        let weights = OverlayPanel.harmonicSilkWeights(forNormalizedPitch: Float(pitch))
+        let baseAmp = Double(
+            OverlayPanel.ribbonPeakAmplitude(
+                forNormalizedLevel: Float(lvl),
+                maxAmplitude: maxAmp
+            )
+        )
+
+        let steps = max(44, Int((width / 1.5).rounded()))
+        let highPath = CGMutablePath()
+        let midPath = CGMutablePath()
+        let primaryPath = CGMutablePath()
+
+        let phaseSlow = motion.phaseSlow
+        let phaseMed = motion.phaseMed
+        let phaseFast = motion.phaseFast
+
+        for index in 0...steps {
+            let u = Double(index) / Double(steps)
+            let x = CGFloat(u) * width
+            let envHigh = pow(sin(.pi * u), 1.6)
+            let envPrimary = pow(sin(.pi * u), 1.55)
+
+            let yHigh = midY + CGFloat(
+                envHigh * baseAmp * (0.25 + (0.85 * weights.high)) * sin((2.0 * .pi * 4.0 * u) - phaseFast)
+            )
+            let yMid = midY + CGFloat(
+                envHigh * baseAmp * 0.78 * sin((2.0 * .pi * 2.4 * u) + phaseMed)
+            )
+            let primaryWave =
+                (weights.low * sin((2.0 * .pi * 1.2 * u) - phaseSlow))
+                + (weights.mid * sin((2.0 * .pi * 2.4 * u) - (phaseSlow * 1.25) + 0.5))
+                + (weights.high * sin((2.0 * .pi * 4.0 * u) - (phaseFast * 0.85)))
+            let yPrimary = midY + CGFloat(envPrimary * baseAmp * primaryWave)
+
+            let ptHigh = CGPoint(x: x, y: yHigh)
+            let ptMid = CGPoint(x: x, y: yMid)
+            let ptPrimary = CGPoint(x: x, y: yPrimary)
+
+            if index == 0 {
+                highPath.move(to: ptHigh)
+                midPath.move(to: ptMid)
+                primaryPath.move(to: ptPrimary)
+            } else {
+                highPath.addLine(to: ptHigh)
+                midPath.addLine(to: ptMid)
+                primaryPath.addLine(to: ptPrimary)
+            }
+        }
+
+        // Thread 3: High harmonic silk (4.0 cycles)
+        let highAlpha = 0.12 + (0.46 * lvl * (0.2 + (0.8 * weights.high)))
+        strokeWithEdgeFade(cg, path: highPath, width: width, midY: midY, alpha: highAlpha, lineWidth: 0.85)
+
+        // Thread 2: Counter harmonic silk (2.4 cycles)
+        let midAlpha = 0.22 + (0.42 * lvl)
+        strokeWithEdgeFade(cg, path: midPath, width: width, midY: midY, alpha: midAlpha, lineWidth: 1.0)
+
+        // Thread 1: Primary vocal harmonic silk
+        let primaryAlpha = 0.58 + (0.40 * lvl)
+        strokeWithEdgeFade(cg, path: primaryPath, width: width, midY: midY, alpha: primaryAlpha, lineWidth: 1.45)
+    }
+
+    private func strokeWithEdgeFade(
+        _ cg: CGContext,
+        path: CGPath,
+        width: CGFloat,
+        midY: CGFloat,
+        alpha: Double,
+        lineWidth: CGFloat
+    ) {
+        let clampedAlpha = CGFloat(min(max(alpha, 0), 1))
+        let colors: [CGColor] = [
+            CGColor(colorSpace: colorSpace, components: [1, 1, 1, 0])!,
+            CGColor(colorSpace: colorSpace, components: [1, 1, 1, clampedAlpha])!,
+            CGColor(colorSpace: colorSpace, components: [1, 1, 1, clampedAlpha])!,
+            CGColor(colorSpace: colorSpace, components: [1, 1, 1, 0])!,
+        ]
+        let locations: [CGFloat] = [0.0, 0.15, 0.85, 1.0]
+        guard let gradient = CGGradient(colorsSpace: colorSpace, colors: colors as CFArray, locations: locations) else {
+            return
+        }
+
+        cg.saveGState()
+        cg.addPath(path)
+        cg.setLineWidth(lineWidth)
+        cg.setLineCap(.round)
+        cg.setLineJoin(.round)
+        cg.replacePathWithStrokedPath()
+        cg.clip()
+        cg.drawLinearGradient(
+            gradient,
+            start: CGPoint(x: 0, y: midY),
+            end: CGPoint(x: width, y: midY),
+            options: []
+        )
+        cg.restoreGState()
+    }
+}
+
+@MainActor
+private final class FinalizingTrackNSView: NSView {
+    private var displayLink: CADisplayLink?
+    private let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 76, height: OverlayPanel.ribbonHeight))
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
+    override var isOpaque: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        stopDisplayLink()
+        guard window != nil else { return }
+
+        let proxy = DisplayLinkProxy(owner: self) { [weak self] link in
+            guard let self else {
+                link.invalidate()
+                return
+            }
+            self.needsDisplay = true
+        }
+        let link = displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
+        let width = bounds.width
+        let height = bounds.height
+        guard width > 8, height > 4 else { return }
+
+        cg.clear(bounds)
+        cg.setAllowsAntialiasing(true)
+        cg.setShouldAntialias(true)
+
+        let midY = height * 0.5
+        let inset: CGFloat = 4
+        let trackWidth = max(1, width - (inset * 2))
+
+        cg.saveGState()
+        cg.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1, 1, 1, 0.16])!)
+        cg.setLineWidth(1.35)
+        cg.setLineCap(.round)
+        cg.move(to: CGPoint(x: inset, y: midY))
+        cg.addLine(to: CGPoint(x: width - inset, y: midY))
+        cg.strokePath()
+        cg.restoreGState()
+
+        let period = 0.95
+        let progress = CACurrentMediaTime().truncatingRemainder(dividingBy: period) / period
+        let segmentWidth: CGFloat = 20
+        let travel = trackWidth + segmentWidth
+        let startX = inset - segmentWidth + (CGFloat(progress) * travel)
+        let clippedStart = max(inset, startX)
+        let clippedEnd = min(width - inset, startX + segmentWidth)
+
+        guard clippedEnd > clippedStart else { return }
+
+        let colors: [CGColor] = [
+            CGColor(colorSpace: colorSpace, components: [1, 1, 1, 0.15])!,
+            CGColor(colorSpace: colorSpace, components: [1, 1, 1, 0.92])!,
+            CGColor(colorSpace: colorSpace, components: [1, 1, 1, 0.15])!,
+        ]
+        let locations: [CGFloat] = [0.0, 0.5, 1.0]
+        guard let gradient = CGGradient(colorsSpace: colorSpace, colors: colors as CFArray, locations: locations) else {
+            return
+        }
+
+        let glowPath = CGMutablePath()
+        glowPath.move(to: CGPoint(x: clippedStart, y: midY))
+        glowPath.addLine(to: CGPoint(x: clippedEnd, y: midY))
+
+        cg.saveGState()
+        cg.addPath(glowPath)
+        cg.setLineWidth(1.55)
+        cg.setLineCap(.round)
+        cg.replacePathWithStrokedPath()
+        cg.clip()
+        cg.drawLinearGradient(
+            gradient,
+            start: CGPoint(x: startX, y: midY),
+            end: CGPoint(x: startX + segmentWidth, y: midY),
+            options: []
+        )
+        cg.restoreGState()
+    }
+}
+
+private struct WhisperRibbonRepresentable: NSViewRepresentable {
+    let motion: WhisperRibbonMotionState
+
+    func makeNSView(context: Context) -> HarmonicSilkRibbonNSView {
+        HarmonicSilkRibbonNSView(motion: motion)
+    }
+
+    func updateNSView(_ nsView: HarmonicSilkRibbonNSView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: HarmonicSilkRibbonNSView, coordinator: ()) {
+        nsView.stopDisplayLink()
+    }
+}
+
+private struct WhisperFinalizingRepresentable: NSViewRepresentable {
+    func makeNSView(context: Context) -> FinalizingTrackNSView {
+        FinalizingTrackNSView()
+    }
+
+    func updateNSView(_ nsView: FinalizingTrackNSView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: FinalizingTrackNSView, coordinator: ()) {
+        nsView.stopDisplayLink()
     }
 }
 
@@ -154,184 +487,6 @@ private final class OverlayViewModel: ObservableObject {
     let motion = WhisperRibbonMotionState()
     var onStop: (@MainActor () -> Void)?
     var onCancel: (@MainActor () -> Void)?
-}
-
-private struct WhisperRibbonView: View {
-    let motion: WhisperRibbonMotionState
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 1.0 / 60.0)) { context in
-            let tick = context.date
-            Canvas { graphics, size in
-                _ = tick
-                drawRibbon(in: graphics, size: size, now: CACurrentMediaTime())
-            }
-        }
-        .frame(width: OverlayPanel.ribbonWidth, height: OverlayPanel.ribbonHeight)
-    }
-
-    private func drawRibbon(in graphics: GraphicsContext, size: CGSize, now: Double) {
-        motion.step(now: now)
-
-        let width = size.width
-        let height = size.height
-        let midY = height * 0.5
-        let maxAmp = min(OverlayPanel.ribbonMaxAmplitude, (height * 0.5) - 1.5)
-
-        let level = motion.smoothedLevel
-        let pitch = motion.smoothedPitch
-        let confidence = motion.smoothedConfidence
-        let cycles = Double(OverlayPanel.ribbonWaveCycles(forNormalizedPitch: Float(pitch)))
-        let secondaryCycles = cycles * 1.48
-        let shimmerCycles = cycles * 2.15
-        let unvoicedShimmer = level * (1.0 - confidence) * 0.28
-
-        var primaryPath = Path()
-        var secondaryPath = Path()
-        var harmonicPath = Path()
-
-        let steps = max(24, Int(width / 1.5))
-        for step in 0...steps {
-            let u = Double(step) / Double(steps)
-            let x = u * width
-            let envelope = pow(sin(.pi * u), 1.55)
-            let localLevel = (0.62 * level) + (0.38 * motion.trailEnergy(at: u))
-            let primaryAmp = Double(
-                OverlayPanel.ribbonPeakAmplitude(
-                    forNormalizedLevel: Float(localLevel),
-                    maxAmplitude: maxAmp
-                )
-            )
-            let secondaryAmp = 0.55 + ((primaryAmp - 0.55) * 0.76)
-            let harmonicAmp = maxAmp * 0.44 * localLevel * confidence
-
-            let primaryAngle = (2.0 * .pi * cycles * u) - motion.primaryPhase
-            let shimmerAngle = (2.0 * .pi * shimmerCycles * u) - (motion.primaryPhase * 1.85)
-            let secondaryAngle = (2.0 * .pi * secondaryCycles * u) + motion.secondaryPhase
-            let harmonicAngle = (2.0 * .pi * (cycles * 2.0) * u) - (motion.primaryPhase * 1.35) + 2.1
-
-            let shimmer = unvoicedShimmer * maxAmp * sin(shimmerAngle)
-            let y1 = midY + envelope * (primaryAmp * sin(primaryAngle) + shimmer)
-            let y2 = midY + envelope * secondaryAmp * sin(secondaryAngle)
-            let y3 = midY + envelope * harmonicAmp * sin(harmonicAngle)
-
-            let p1 = CGPoint(x: x, y: y1)
-            let p2 = CGPoint(x: x, y: y2)
-            let p3 = CGPoint(x: x, y: y3)
-
-            if step == 0 {
-                primaryPath.move(to: p1)
-                secondaryPath.move(to: p2)
-                harmonicPath.move(to: p3)
-            } else {
-                primaryPath.addLine(to: p1)
-                secondaryPath.addLine(to: p2)
-                harmonicPath.addLine(to: p3)
-            }
-        }
-
-        let startPoint = CGPoint(x: 0, y: midY)
-        let endPoint = CGPoint(x: width, y: midY)
-
-        if level * confidence > 0.12 {
-            let harmonicAlpha = 0.08 + (0.18 * level * confidence)
-            graphics.stroke(
-                harmonicPath,
-                with: .linearGradient(
-                    edgeFadeGradient(peakAlpha: harmonicAlpha),
-                    startPoint: startPoint,
-                    endPoint: endPoint
-                ),
-                style: StrokeStyle(lineWidth: 0.9, lineCap: .round, lineJoin: .round)
-            )
-        }
-
-        let secondaryAlpha = 0.24 + (0.28 * level)
-        graphics.stroke(
-            secondaryPath,
-            with: .linearGradient(
-                edgeFadeGradient(peakAlpha: secondaryAlpha),
-                startPoint: startPoint,
-                endPoint: endPoint
-            ),
-            style: StrokeStyle(lineWidth: 1.1, lineCap: .round, lineJoin: .round)
-        )
-
-        let primaryAlpha = 0.62 + (0.36 * level)
-        graphics.stroke(
-            primaryPath,
-            with: .linearGradient(
-                edgeFadeGradient(peakAlpha: primaryAlpha),
-                startPoint: startPoint,
-                endPoint: endPoint
-            ),
-            style: StrokeStyle(lineWidth: 1.55, lineCap: .round, lineJoin: .round)
-        )
-    }
-
-    private func edgeFadeGradient(peakAlpha: Double) -> Gradient {
-        Gradient(stops: [
-            .init(color: Color.white.opacity(0), location: 0.0),
-            .init(color: Color.white.opacity(peakAlpha), location: 0.16),
-            .init(color: Color.white.opacity(peakAlpha), location: 0.84),
-            .init(color: Color.white.opacity(0), location: 1.0),
-        ])
-    }
-}
-
-private struct WhisperFinalizingRibbonView: View {
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 1.0 / 60.0)) { context in
-            let date = context.date
-            Canvas { graphics, size in
-                drawFinalizing(in: graphics, size: size, date: date)
-            }
-        }
-        .frame(width: 76, height: OverlayPanel.ribbonHeight)
-    }
-
-    private func drawFinalizing(in graphics: GraphicsContext, size: CGSize, date: Date) {
-        let midY = size.height * 0.5
-        let inset: CGFloat = 4
-        let trackWidth = max(1, size.width - (inset * 2))
-
-        var track = Path()
-        track.move(to: CGPoint(x: inset, y: midY))
-        track.addLine(to: CGPoint(x: size.width - inset, y: midY))
-        graphics.stroke(
-            track,
-            with: .color(Color.white.opacity(0.16)),
-            style: StrokeStyle(lineWidth: 1.35, lineCap: .round)
-        )
-
-        let period = 0.95
-        let progress = date.timeIntervalSinceReferenceDate
-            .truncatingRemainder(dividingBy: period) / period
-        let segmentWidth: CGFloat = 20
-        let travel = trackWidth + segmentWidth
-        let startX = inset - segmentWidth + (CGFloat(progress) * travel)
-        let clippedStart = max(inset, startX)
-        let clippedEnd = min(size.width - inset, startX + segmentWidth)
-
-        if clippedEnd > clippedStart {
-            var glow = Path()
-            glow.move(to: CGPoint(x: clippedStart, y: midY))
-            glow.addLine(to: CGPoint(x: clippedEnd, y: midY))
-            graphics.stroke(
-                glow,
-                with: .linearGradient(
-                    Gradient(colors: [
-                        Color.white.opacity(0.15),
-                        Color.white.opacity(0.92),
-                        Color.white.opacity(0.15),
-                    ]),
-                    startPoint: CGPoint(x: startX, y: midY),
-                    endPoint: CGPoint(x: startX + segmentWidth, y: midY)
-                ),
-                style: StrokeStyle(lineWidth: 1.55, lineCap: .round)
-            )
-        }
-    }
 }
 
 private struct RibbonControlButton: View {
@@ -382,7 +537,8 @@ private struct WhisperRibbonOverlayView: View {
                                 action: onCancel
                             )
                         }
-                        WhisperRibbonView(motion: model.motion)
+                        WhisperRibbonRepresentable(motion: model.motion)
+                            .frame(width: OverlayPanel.ribbonWidth, height: OverlayPanel.ribbonHeight)
                         if let onStop = model.onStop {
                             RibbonControlButton(
                                 systemName: "checkmark",
@@ -406,7 +562,8 @@ private struct WhisperRibbonOverlayView: View {
                                 action: onCancel
                             )
                         }
-                        WhisperFinalizingRibbonView()
+                        WhisperFinalizingRepresentable()
+                            .frame(width: 76, height: OverlayPanel.ribbonHeight)
                     }
                     .padding(.leading, 4)
                     .padding(.trailing, 12)
@@ -513,8 +670,8 @@ public final class OverlayPanel: NSPanel {
     public nonisolated static let compactHeight: CGFloat = 30
     public nonisolated static let ribbonWidth: CGFloat = 80
     public nonisolated static let ribbonHeight: CGFloat = 20
-    public nonisolated static let ribbonRestingAmplitude: CGFloat = 0.75
-    public nonisolated static let ribbonMaxAmplitude: CGFloat = 8.5
+    public nonisolated static let ribbonRestingAmplitude: CGFloat = 0.5
+    public nonisolated static let ribbonMaxAmplitude: CGFloat = 8.6
 
     private static let bottomMargin: CGFloat = 22
     private static let minWidth: CGFloat = 96
@@ -564,20 +721,22 @@ public final class OverlayPanel: NSPanel {
         guard level.isFinite, level > 0 else {
             return ribbonRestingAmplitude
         }
-        let clamped = min(max(Double(level), 0), 1)
-        let curved = pow(clamped, 0.82)
+        let clamped = min(max(CGFloat(level), 0), 1)
         let travel = max(0, maxAmplitude - ribbonRestingAmplitude)
-        return ribbonRestingAmplitude + (travel * CGFloat(curved))
+        return ribbonRestingAmplitude + (travel * clamped)
     }
 
-    public nonisolated static func ribbonWaveCycles(forNormalizedPitch pitch: Float) -> CGFloat {
-        let safePitch: CGFloat
-        if pitch.isFinite {
-            safePitch = CGFloat(min(max(pitch, 0), 1))
-        } else {
-            safePitch = 0.5
-        }
-        return 1.25 + (3.55 * safePitch)
+    public nonisolated static func harmonicSilkWeights(forNormalizedPitch pitch: Float) -> HarmonicSilkWeights {
+        let p = pitch.isFinite ? min(max(Double(pitch), 0), 1) : 0.5
+        let wLow = pow(max(0, 1.0 - (p * 1.45)), 1.2)
+        let wMid = max(0, 1.0 - (abs(p - 0.48) * 2.1))
+        let wHigh = pow(max(0, (p - 0.25) * 1.35), 1.2)
+        let sum = max(0.01, wLow + wMid + wHigh)
+        return HarmonicSilkWeights(
+            low: wLow / sum,
+            mid: wMid / sum,
+            high: wHigh / sum
+        )
     }
 
     public static func makePanel() -> OverlayPanel {

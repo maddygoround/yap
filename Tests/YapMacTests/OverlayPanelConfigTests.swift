@@ -73,7 +73,7 @@ struct OverlayPanelConfigTests {
         #expect(initialFrame.width <= 150)
 
         panel.pushAudioTelemetry(VoiceTelemetry(frames: [
-            VoiceFrame(level: 0.72, pitchHz: 240, normalizedPitch: 0.68, pitchConfidence: 0.9, duration: 0.02),
+            VoiceFrame(level: 0.72, pitchHz: 240, normalizedPitch: 0.68, pitchConfidence: 0.9, duration: 0.011),
         ]))
         panel.update(
             state: .listening(
@@ -102,7 +102,7 @@ struct OverlayPanelConfigTests {
     }
 
     @Test
-    func ribbonAmplitudeAndWaveCyclesReactToLoudnessAndPitch() {
+    func harmonicSilkWeightsShiftSmoothlyAcrossLowMidAndHighPitchWithoutAccordion() {
         let resting = OverlayPanel.ribbonPeakAmplitude(forNormalizedLevel: 0.0)
         let quietSpeech = OverlayPanel.ribbonPeakAmplitude(forNormalizedLevel: 0.4)
         let loudSpeech = OverlayPanel.ribbonPeakAmplitude(forNormalizedLevel: 1.0)
@@ -110,23 +110,29 @@ struct OverlayPanelConfigTests {
         #expect(resting == OverlayPanel.ribbonRestingAmplitude)
         #expect(OverlayPanel.ribbonPeakAmplitude(forNormalizedLevel: -0.5) == resting)
         #expect(OverlayPanel.ribbonPeakAmplitude(forNormalizedLevel: .nan) == resting)
-        #expect(quietSpeech > resting + 3.0)
+        #expect(quietSpeech > resting + 2.5)
         #expect(loudSpeech > quietSpeech)
         #expect(loudSpeech <= OverlayPanel.ribbonMaxAmplitude)
 
-        let lowPitchCycles = OverlayPanel.ribbonWaveCycles(forNormalizedPitch: 0.15)
-        let midPitchCycles = OverlayPanel.ribbonWaveCycles(forNormalizedPitch: 0.50)
-        let highPitchCycles = OverlayPanel.ribbonWaveCycles(forNormalizedPitch: 0.90)
-        let nanPitchCycles = OverlayPanel.ribbonWaveCycles(forNormalizedPitch: .nan)
+        let low = OverlayPanel.harmonicSilkWeights(forNormalizedPitch: 0.10)
+        let mid = OverlayPanel.harmonicSilkWeights(forNormalizedPitch: 0.50)
+        let high = OverlayPanel.harmonicSilkWeights(forNormalizedPitch: 0.90)
+        let nanWeights = OverlayPanel.harmonicSilkWeights(forNormalizedPitch: .nan)
 
-        #expect(lowPitchCycles < midPitchCycles)
-        #expect(midPitchCycles < highPitchCycles)
-        #expect(highPitchCycles - lowPitchCycles > 2.0)
-        #expect(nanPitchCycles == midPitchCycles)
+        // Sum always normalized to 1.0
+        #expect(abs((low.low + low.mid + low.high) - 1.0) < 0.001)
+        #expect(abs((mid.low + mid.mid + mid.high) - 1.0) < 0.001)
+        #expect(abs((high.low + high.mid + high.high) - 1.0) < 0.001)
+
+        // Deep voice dominates low arch; mid dominates center; high dominates upper harmonic
+        #expect(low.low > 0.65 && low.high == 0)
+        #expect(mid.mid > 0.55)
+        #expect(high.high > 0.75 && high.low == 0)
+        #expect(nanWeights == mid)
     }
 
     @Test @MainActor
-    func overlayVisualEffectSubviewsAcceptFirstMouseWithoutFocusTheft() {
+    func overlayVisualEffectAndRibbonSubviewsAcceptFirstMouseWithoutFocusTheft() {
         _ = NSApplication.shared
         let panel = OverlayPanel.makePanel()
         defer { panel.orderOut(nil) }
@@ -146,72 +152,72 @@ struct OverlayPanelConfigTests {
         }
         #expect(contentView.acceptsFirstMouse(for: nil) == true)
 
-        let visualEffects = collectViews(in: contentView).compactMap { $0 as? NSVisualEffectView }
+        let allViews = collectViews(in: contentView)
+        let visualEffects = allViews.compactMap { $0 as? NSVisualEffectView }
         #expect(!visualEffects.isEmpty)
         for view in visualEffects {
             #expect(view.acceptsFirstMouse(for: nil) == true)
         }
+
+        let ribbonViews = allViews.compactMap { $0 as? HarmonicSilkRibbonNSView }
+        #expect(ribbonViews.count == 1)
+        #expect(ribbonViews[0].acceptsFirstMouse(for: nil) == true)
     }
 
     @Test @MainActor
-    func whisperRibbonMotionStateTracksLoudnessPitchAndDecaysOnSilence() {
+    func harmonicSilkSpringTracksLoudnessAndPitchAt120HzWithoutOvershootOrLag() {
         let motion = WhisperRibbonMotionState()
-        let baseTime = 100.0
+        var t = 100.0
+        let lowTelemetry = VoiceTelemetry(frames: [
+            VoiceFrame(level: 0.85, pitchHz: 95, normalizedPitch: 0.15, pitchConfidence: 0.92, duration: 0.011),
+        ])
+        let highTelemetry = VoiceTelemetry(frames: [
+            VoiceFrame(level: 0.85, pitchHz: 185, normalizedPitch: 0.92, pitchConfidence: 0.95, duration: 0.011),
+        ])
 
-        // Low pitch voice frames
-        motion.enqueue(
-            VoiceTelemetry(frames: [
-                VoiceFrame(level: 0.80, pitchHz: 105, normalizedPitch: 0.20, pitchConfidence: 0.92, duration: 0.02),
-                VoiceFrame(level: 0.82, pitchHz: 105, normalizedPitch: 0.20, pitchConfidence: 0.92, duration: 0.02),
-                VoiceFrame(level: 0.80, pitchHz: 105, normalizedPitch: 0.20, pitchConfidence: 0.92, duration: 0.02),
-            ]),
-            now: baseTime
-        )
-        var t = baseTime
-        for _ in 0..<6 {
-            t += 0.016
+        // Stream 10.6ms telemetry over a 220 ms low-pitch syllable @ 120 Hz display refresh
+        for frameIndex in 0..<26 {
+            if frameIndex % 2 == 0 {
+                motion.enqueue(lowTelemetry, now: t)
+            }
+            t += 1.0 / 120.0
             motion.step(now: t)
+            // Critically damped spring must never overshoot target 0.85
+            #expect(motion.smoothedLevel <= 0.86)
         }
         let lowLevel = motion.smoothedLevel
         let lowPitch = motion.smoothedPitch
-        let phaseBeforeLowStep = motion.primaryPhase
-        motion.step(now: t + 0.016)
-        let lowPhaseDelta = motion.primaryPhase - phaseBeforeLowStep
-        t += 0.016
+        let phaseBeforeLow = motion.phaseFast
+        t += 1.0 / 120.0
+        motion.step(now: t)
+        let lowFastDelta = motion.phaseFast - phaseBeforeLow
 
-        #expect(lowLevel > 0.60)
-        #expect(lowPitch < 0.35)
+        #expect(lowLevel > 0.78)
+        #expect(lowPitch < 0.28)
 
-        // High pitch voice frames at similar loudness -> higher pitch and faster phase flow
-        motion.enqueue(
-            VoiceTelemetry(frames: [
-                VoiceFrame(level: 0.80, pitchHz: 320, normalizedPitch: 0.87, pitchConfidence: 0.95, duration: 0.02),
-                VoiceFrame(level: 0.82, pitchHz: 320, normalizedPitch: 0.87, pitchConfidence: 0.95, duration: 0.02),
-                VoiceFrame(level: 0.80, pitchHz: 320, normalizedPitch: 0.87, pitchConfidence: 0.95, duration: 0.02),
-                VoiceFrame(level: 0.80, pitchHz: 320, normalizedPitch: 0.87, pitchConfidence: 0.95, duration: 0.02),
-                VoiceFrame(level: 0.80, pitchHz: 320, normalizedPitch: 0.87, pitchConfidence: 0.95, duration: 0.02),
-            ]),
-            now: t
-        )
-        for _ in 0..<10 {
-            t += 0.016
+        // Shift to high-pitch syllable over 250 ms at same loudness
+        for frameIndex in 0..<30 {
+            if frameIndex % 2 == 0 {
+                motion.enqueue(highTelemetry, now: t)
+            }
+            t += 1.0 / 120.0
             motion.step(now: t)
         }
         let highPitch = motion.smoothedPitch
-        let phaseBeforeHighStep = motion.primaryPhase
-        motion.step(now: t + 0.016)
-        let highPhaseDelta = motion.primaryPhase - phaseBeforeHighStep
-        t += 0.016
+        let phaseBeforeHigh = motion.phaseFast
+        t += 1.0 / 120.0
+        motion.step(now: t)
+        let highFastDelta = motion.phaseFast - phaseBeforeHigh
 
-        #expect(highPitch > 0.70)
-        #expect(highPitch > lowPitch + 0.35)
-        #expect(highPhaseDelta > lowPhaseDelta * 1.2)
+        #expect(highPitch > 0.75)
+        #expect(highFastDelta > lowFastDelta * 1.1)
 
-        // Silence timeout decays smoothed level back near rest
-        for _ in 0..<30 {
-            t += 0.02
+        // Silence decays smoothly back near zero without ringing
+        for _ in 0..<60 { // 500 ms @ 120 Hz
+            t += 1.0 / 120.0
             motion.step(now: t)
+            #expect(motion.smoothedLevel >= -0.001)
         }
-        #expect(motion.smoothedLevel < 0.10)
+        #expect(motion.smoothedLevel < 0.08)
     }
 }
