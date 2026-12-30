@@ -10,7 +10,6 @@ private func makeVoicedWave(
 ) -> [Float] {
     (0..<sampleCount).map { index in
         let t = Double(index) / sampleRate
-        // Fundamental + gentle 2nd & 3rd harmonics to resemble human vocal timbre
         let fundamental = sin(2.0 * .pi * frequencyHz * t)
         let second = 0.35 * sin(2.0 * .pi * (frequencyHz * 2.0) * t)
         let third = 0.15 * sin(2.0 * .pi * (frequencyHz * 3.0) * t)
@@ -30,68 +29,104 @@ private func makeDeterministicNoise(amplitude: Float, sampleCount: Int) -> [Floa
 @Suite
 struct VoiceAnalyzerTests {
     @Test
-    func normalizedLoudnessGatesRoomFloorAndPreservesSpeechDynamicRange() {
-        #expect(VoiceAnalyzer.normalizedLoudness(rms: 0.0) == 0.0)
-        #expect(VoiceAnalyzer.normalizedLoudness(rms: -0.5) == 0.0)
-        #expect(VoiceAnalyzer.normalizedLoudness(rms: .nan) == 0.0)
-        #expect(VoiceAnalyzer.normalizedLoudness(rms: .infinity) == 0.0)
-        #expect(VoiceAnalyzer.normalizedLoudness(rms: 0.001) == 0.0)
+    func syllableContrastAppliesCalibratedGateAndPowerCurve() {
+        #expect(VoiceAnalyzer.applySyllableContrast(0.0) == 0.0)
+        #expect(VoiceAnalyzer.applySyllableContrast(-0.3) == 0.0)
+        #expect(VoiceAnalyzer.applySyllableContrast(.nan) == 0.0)
+        #expect(VoiceAnalyzer.applySyllableContrast(0.04, contrast: 1.20) == 0.0)
+        #expect(VoiceAnalyzer.applySyllableContrast(1.0, contrast: 1.20) == 1.0)
 
-        let quiet = VoiceAnalyzer.normalizedLoudness(rms: 0.015)
-        let conversational = VoiceAnalyzer.normalizedLoudness(rms: 0.045)
-        let loud = VoiceAnalyzer.normalizedLoudness(rms: 0.22)
-
-        #expect(quiet > 0.30)
-        #expect(conversational > quiet + 0.15)
-        #expect(conversational < 0.90)
-        #expect(loud == 1.0)
+        let mid = VoiceAnalyzer.applySyllableContrast(0.55, contrast: 1.20)
+        let high = VoiceAnalyzer.applySyllableContrast(0.85, contrast: 1.20)
+        #expect(mid > 0.35 && mid < 0.60)
+        #expect(high > mid + 0.25)
     }
 
     @Test
-    func detectsFundamentalPitchAcrossLowMidAndHighVoices() {
-        let lowAnalyzer = VoiceAnalyzer()
-        let lowTelemetry = lowAnalyzer.analyze(samples: makeVoicedWave(frequencyHz: 110, sampleCount: 960))
-        let low = lowTelemetry.latestFrame
+    func adaptsToQuietMacBookMicFloorAndTracksQuietSpeechAndPitch() {
+        let analyzer = VoiceAnalyzer()
 
-        let midAnalyzer = VoiceAnalyzer()
-        let midTelemetry = midAnalyzer.analyze(samples: makeVoicedWave(frequencyHz: 185, sampleCount: 960))
-        let mid = midTelemetry.latestFrame
+        // Prime with quiet room noise around -78 dB (RMS ~0.00013)
+        let quietRoom = makeDeterministicNoise(amplitude: 0.00022, sampleCount: 640)
+        let roomResult = analyzer.analyze(samples: quietRoom)
+        #expect(roomResult.latestFrame.level < 0.05)
 
-        let highAnalyzer = VoiceAnalyzer()
-        let highTelemetry = highAnalyzer.analyze(samples: makeVoicedWave(frequencyHz: 310, sampleCount: 960))
-        let high = highTelemetry.latestFrame
+        // Quiet conversational speech around -45 dB (RMS ~0.0056) at 115 Hz
+        // Previously hardcoded -52..-14 dB capped this at ~17% and dropped pitch!
+        let quietSpeech = makeVoicedWave(frequencyHz: 115, amplitude: 0.011, sampleCount: 960)
+        let speechResult = analyzer.analyze(samples: quietSpeech)
+        let frame = speechResult.latestFrame
 
-        #expect(abs(low.pitchHz - 110) < 6)
-        #expect(abs(mid.pitchHz - 185) < 9)
-        #expect(abs(high.pitchHz - 310) < 15)
+        #expect(frame.level > 0.65)
+        #expect(abs(frame.pitchHz - 115) < 8)
+        #expect(frame.pitchConfidence > 0.7)
 
-        #expect(low.pitchConfidence > 0.7)
-        #expect(mid.pitchConfidence > 0.7)
-        #expect(high.pitchConfidence > 0.7)
-
-        #expect(low.normalizedPitch < 0.35)
-        #expect(mid.normalizedPitch > 0.45 && mid.normalizedPitch < 0.65)
-        #expect(high.normalizedPitch > 0.75)
-        #expect(low.normalizedPitch < mid.normalizedPitch)
-        #expect(mid.normalizedPitch < high.normalizedPitch)
+        // Returning to quiet room noise drops cleanly back to zero
+        let trailingRoom = analyzer.analyze(samples: quietRoom)
+        #expect(trailingRoom.latestFrame.level < 0.05)
     }
 
     @Test
-    func chunksLongAudioBufferIntoSequentialTwentyMillisecondFrames() {
+    func handlesFirstWordImmediatelyWithoutPriorSilencePriming() {
+        let analyzer = VoiceAnalyzer()
+
+        // User starts speaking mid-word (-45 dB) the millisecond dictation starts
+        let immediateSpeech = makeVoicedWave(frequencyHz: 130, amplitude: 0.011, sampleCount: 960)
+        let frame = analyzer.analyze(samples: immediateSpeech).latestFrame
+
+        #expect(frame.level > 0.55)
+        #expect(abs(frame.pitchHz - 130) < 8)
+    }
+
+    @Test
+    func relativePitchNormalizesAroundSpeakersNaturalCenter() {
+        let analyzer = VoiceAnalyzer()
+
+        // Establish a deep speaker center around 115 Hz over ~1.5s of speech
+        let baseTone = makeVoicedWave(frequencyHz: 115, amplitude: 0.04, sampleCount: 1600)
+        for _ in 0..<15 {
+            _ = analyzer.analyze(samples: baseTone)
+        }
+        let centerFrame = analyzer.analyze(samples: baseTone).latestFrame
+        #expect(centerFrame.normalizedPitch > 0.42 && centerFrame.normalizedPitch < 0.58)
+
+        // Drop low (85 Hz) -> moves strongly toward low end (< 0.25)
+        let lowFrame = analyzer.analyze(samples: makeVoicedWave(frequencyHz: 85, amplitude: 0.04, sampleCount: 960)).latestFrame
+        #expect(abs(lowFrame.pitchHz - 85) < 6)
+        #expect(lowFrame.normalizedPitch < 0.25)
+
+        // Rise high (175 Hz) -> moves strongly toward high end (> 0.75)
+        let highFrame = analyzer.analyze(samples: makeVoicedWave(frequencyHz: 175, amplitude: 0.04, sampleCount: 960)).latestFrame
+        #expect(abs(highFrame.pitchHz - 175) < 10)
+        #expect(highFrame.normalizedPitch > 0.75)
+    }
+
+    @Test
+    func chunksLongAudioBufferIntoSequentialSubFramesAndHandlesShortTenMsChunks() {
         let analyzer = VoiceAnalyzer()
         let silence = [Float](repeating: 0, count: 640) // 40 ms
-        let tone = makeVoicedWave(frequencyHz: 220, amplitude: 0.09, sampleCount: 960) // 60 ms
+        let tone = makeVoicedWave(frequencyHz: 220, amplitude: 0.08, sampleCount: 960) // 60 ms
         let telemetry = analyzer.analyze(samples: silence + tone)
 
         #expect(telemetry.frames.count == 5)
         #expect(telemetry.frames[0].level == 0)
         #expect(telemetry.frames[1].level == 0)
-        #expect(telemetry.frames[2].level > 0.5)
-        #expect(telemetry.frames[4].level > 0.5)
+        #expect(telemetry.frames[4].level > 0.65)
         #expect(abs(telemetry.frames[4].pitchHz - 220) < 12)
-        for frame in telemetry.frames {
-            #expect(abs(frame.duration - 0.02) < 0.0001)
+
+        // Short ~10.6ms streaming chunks (170 samples @ 16kHz from AVAudioSinkNode)
+        let streaming = VoiceAnalyzer()
+        let wave = makeVoicedWave(frequencyHz: 140, amplitude: 0.05, sampleCount: 1020)
+        var latest = VoiceFrame.silent
+        for start in stride(from: 0, to: wave.count, by: 170) {
+            let chunk = Array(wave[start..<min(start + 170, wave.count)])
+            let out = streaming.analyze(samples: chunk)
+            #expect(out.frames.count == 1)
+            latest = out.latestFrame
         }
+        #expect(latest.level > 0.60)
+        #expect(abs(latest.pitchHz - 140) < 8)
+        #expect(latest.pitchConfidence > 0.7)
     }
 
     @Test
@@ -102,26 +137,10 @@ struct VoiceAnalyzerTests {
         #expect(silent.latestFrame.pitchHz == 0)
         #expect(silent.latestFrame.pitchConfidence == 0)
 
-        let noise = analyzer.analyze(samples: makeDeterministicNoise(amplitude: 0.12, sampleCount: 960))
+        let noise = analyzer.analyze(samples: makeDeterministicNoise(amplitude: 0.08, sampleCount: 960))
         let frame = noise.latestFrame
-        #expect(frame.level > 0.4)
+        #expect(frame.level > 0.5)
         #expect(frame.pitchConfidence < 0.35)
         #expect(frame.level.isFinite && frame.pitchHz.isFinite && frame.normalizedPitch.isFinite)
-    }
-
-    @Test
-    func tracksPitchAcrossShortStreamingChunksUsingRollingWindow() {
-        let analyzer = VoiceAnalyzer()
-        let fullWave = makeVoicedWave(frequencyHz: 140, amplitude: 0.08, sampleCount: 1024)
-        var latest = VoiceFrame.silent
-
-        for start in stride(from: 0, to: fullWave.count, by: 256) {
-            let chunk = Array(fullWave[start..<min(start + 256, fullWave.count)])
-            latest = analyzer.analyze(samples: chunk).latestFrame
-        }
-
-        #expect(latest.level > 0.45)
-        #expect(abs(latest.pitchHz - 140) < 8)
-        #expect(latest.pitchConfidence > 0.7)
     }
 }

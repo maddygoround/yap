@@ -44,25 +44,40 @@ public struct VoiceTelemetry: Equatable, Sendable {
 
 public final class VoiceAnalyzer: @unchecked Sendable {
     public static let defaultSampleRate: Double = 16_000
-    public static let subFrameSampleCount: Int = 320 // 20 ms at 16 kHz
+    public static let subFrameSampleCount: Int = 320 // max 20 ms per frame; shorter chunks emit 1:1
     public static let analysisWindowSize: Int = 512  // 32 ms at 16 kHz
-    public static let minPitchHz: Float = 75.0
-    public static let maxPitchHz: Float = 400.0
+    public static let minPitchHz: Float = 70.0
+    public static let maxPitchHz: Float = 420.0
+    public static let defaultSyllableContrast: Float = 1.20
 
-    private static let minSpeechDB: Float = -52.0
-    private static let maxSpeechDB: Float = -14.0
-    private static let pitchNoiseFloorRMS: Float = 0.003
-    private static let yinPrimaryThreshold: Float = 0.22
-    private static let yinFallbackThreshold: Float = 0.40
+    private static let minFloorDB: Float = -88.0
+    private static let maxFloorDB: Float = -38.0
+    private static let primeFloorCeilingDB: Float = -68.0
+    private static let gateOffsetDB: Float = 8.5
+    private static let minDynamicSpanDB: Float = 14.0
+    private static let minPeakMarginDB: Float = 18.0
+    private static let yinPrimaryThreshold: Float = 0.24
+    private static let yinFallbackThreshold: Float = 0.42
+    private static let pitchOctaveSpan: Float = 1.05
 
     private let sampleRate: Double
+    private let syllableContrast: Float
     private let lock = NSLock()
     private var historyWindow: [Float]
     private var validSampleCount: Int = 0
+    private var primed: Bool = false
+    private var noiseFloorDB: Float = -72.0
+    private var speechPeakDB: Float = -50.0
+    private var voiceCenterLogHz: Float = log2(130.0)
+    private var voicedObservationCount: Int = 0
     private var lastVoicedNormalizedPitch: Float = 0.5
 
-    public init(sampleRate: Double = defaultSampleRate) {
+    public init(
+        sampleRate: Double = defaultSampleRate,
+        syllableContrast: Float = defaultSyllableContrast
+    ) {
         self.sampleRate = sampleRate > 0 ? sampleRate : Self.defaultSampleRate
+        self.syllableContrast = syllableContrast
         self.historyWindow = [Float](repeating: 0, count: Self.analysisWindowSize)
     }
 
@@ -70,8 +85,27 @@ public final class VoiceAnalyzer: @unchecked Sendable {
         lock.withLock {
             historyWindow = [Float](repeating: 0, count: Self.analysisWindowSize)
             validSampleCount = 0
+            primed = false
+            noiseFloorDB = -72.0
+            speechPeakDB = -50.0
+            voiceCenterLogHz = log2(130.0)
+            voicedObservationCount = 0
             lastVoicedNormalizedPitch = 0.5
         }
+    }
+
+    public static func applySyllableContrast(
+        _ rawLevel: Float,
+        contrast: Float = defaultSyllableContrast
+    ) -> Float {
+        guard rawLevel.isFinite, rawLevel > 0 else {
+            return 0
+        }
+        let clamped = min(max(rawLevel, 0), 1)
+        let safeContrast = contrast.isFinite ? max(contrast, 0.2) : defaultSyllableContrast
+        let gateBoost = max(0, (safeContrast - 0.8) * 0.14)
+        let gated = max(0, (clamped - gateBoost) / max(0.15, 1.0 - gateBoost))
+        return pow(min(1.0, gated), safeContrast)
     }
 
     public static func normalizedLoudness(rms: Float) -> Float {
@@ -79,29 +113,31 @@ public final class VoiceAnalyzer: @unchecked Sendable {
             return 0
         }
         let db = 20.0 * log10(rms)
-        let scaled = (db - minSpeechDB) / (maxSpeechDB - minSpeechDB)
-        return min(max(scaled, 0), 1)
+        let scaled = (db - (-64.0)) / ((-24.0) - (-64.0))
+        return applySyllableContrast(min(max(scaled, 0), 1))
     }
 
-    public static func normalizedPitch(hz: Float) -> Float {
-        guard hz.isFinite, hz > 0 else {
+    public static func normalizedPitch(hz: Float, centerHz: Float = 130.0) -> Float {
+        guard hz.isFinite, hz > 0, centerHz.isFinite, centerHz > 0 else {
             return 0.5
         }
-        let ratio = log2(hz / minPitchHz) / log2(maxPitchHz / minPitchHz)
-        return min(max(ratio, 0), 1)
+        let deltaOctaves = log2(hz) - log2(centerHz)
+        return min(max(0.5 + (deltaOctaves / pitchOctaveSpan), 0), 1)
     }
 
     public func analyze(samples: [Float], fallbackRMS: Float = 0) -> VoiceTelemetry {
         lock.withLock {
             guard !samples.isEmpty else {
-                let level = Self.normalizedLoudness(rms: fallbackRMS)
+                let dt = Double(Self.subFrameSampleCount) / sampleRate
+                let raw = updateAdaptiveEnergy(rms: fallbackRMS, dt: dt)
+                let level = Self.applySyllableContrast(raw, contrast: syllableContrast)
                 return VoiceTelemetry(frames: [
                     VoiceFrame(
                         level: level,
                         pitchHz: 0,
                         normalizedPitch: lastVoicedNormalizedPitch,
                         pitchConfidence: 0,
-                        duration: Double(Self.subFrameSampleCount) / sampleRate
+                        duration: dt
                     ),
                 ])
             }
@@ -118,13 +154,14 @@ public final class VoiceAnalyzer: @unchecked Sendable {
 
                 appendToHistory(slice)
 
-                let rms = Self.computeRMS(slice)
-                let level = Self.normalizedLoudness(rms: rms)
                 let duration = Double(slice.count) / sampleRate
+                let rms = Self.computeRMS(slice)
+                let rawEnergy = updateAdaptiveEnergy(rms: rms, dt: duration)
+                let level = Self.applySyllableContrast(rawEnergy, contrast: syllableContrast)
 
                 let pitchHz: Float
                 let confidence: Float
-                if level > 0, validSampleCount >= Self.analysisWindowSize {
+                if rawEnergy > 0.08, validSampleCount >= Self.analysisWindowSize {
                     let estimate = Self.estimatePitchYIN(window: historyWindow, sampleRate: sampleRate)
                     pitchHz = estimate.pitchHz
                     confidence = estimate.confidence
@@ -135,7 +172,15 @@ public final class VoiceAnalyzer: @unchecked Sendable {
 
                 let normalizedPitch: Float
                 if pitchHz > 0, confidence > 0 {
-                    normalizedPitch = Self.normalizedPitch(hz: pitchHz)
+                    if confidence > 0.55 {
+                        let logHz = log2(pitchHz)
+                        let tau: Double = voicedObservationCount < 10 ? 0.35 : 4.5
+                        let alpha = Float(1.0 - exp(-duration / tau))
+                        voiceCenterLogHz += (logHz - voiceCenterLogHz) * alpha
+                        voicedObservationCount += 1
+                    }
+                    let deltaOctaves = log2(pitchHz) - voiceCenterLogHz
+                    normalizedPitch = min(max(0.5 + (deltaOctaves / Self.pitchOctaveSpan), 0), 1)
                     lastVoicedNormalizedPitch = normalizedPitch
                 } else {
                     normalizedPitch = lastVoicedNormalizedPitch
@@ -152,6 +197,44 @@ public final class VoiceAnalyzer: @unchecked Sendable {
 
             return VoiceTelemetry(frames: frames)
         }
+    }
+
+    private func updateAdaptiveEnergy(rms: Float, dt: Double) -> Float {
+        guard rms.isFinite, rms > 1e-6 else {
+            return 0
+        }
+        let db = 20.0 * log10(rms)
+        let safeDt = max(0.002, min(dt, 0.1))
+
+        if !primed && db > -115.0 {
+            primed = true
+            let initialFloor = min(Self.primeFloorCeilingDB, max(Self.minFloorDB, db))
+            noiseFloorDB = initialFloor
+            speechPeakDB = max(initialFloor + 20.0, db)
+        }
+
+        if db < noiseFloorDB + 3.0 {
+            let alpha = Float(1.0 - exp(-safeDt / 0.30))
+            noiseFloorDB += (db - noiseFloorDB) * alpha
+        } else {
+            let tau: Double = db < noiseFloorDB + 10.0 ? 6.0 : 14.0
+            let alpha = Float(1.0 - exp(-safeDt / tau))
+            noiseFloorDB += (db - noiseFloorDB) * alpha
+        }
+        noiseFloorDB = min(max(noiseFloorDB, Self.minFloorDB), Self.maxFloorDB)
+
+        if db > speechPeakDB {
+            let alpha = Float(1.0 - exp(-safeDt / 0.05))
+            speechPeakDB += (db - speechPeakDB) * alpha
+        } else {
+            let floorTarget = max(noiseFloorDB + Self.minPeakMarginDB, db)
+            let alpha = Float(1.0 - exp(-safeDt / 5.0))
+            speechPeakDB += (floorTarget - speechPeakDB) * alpha
+        }
+
+        let gateFloor = noiseFloorDB + Self.gateOffsetDB
+        let dynamicSpan = max(Self.minDynamicSpanDB, speechPeakDB - gateFloor)
+        return min(max((db - gateFloor) / dynamicSpan, 0), 1)
     }
 
     private func appendToHistory(_ slice: ArraySlice<Float>) {
@@ -213,8 +296,7 @@ public final class VoiceAnalyzer: @unchecked Sendable {
             centered[index] = value
             energy += Double(value) * Double(value)
         }
-        let rms = Float((energy / Double(count)).squareRoot())
-        guard rms >= pitchNoiseFloorRMS else {
+        guard energy > 1e-10 else {
             return (0, 0)
         }
 
