@@ -51,23 +51,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func observeState() {
-        appDelegate.$dictationState
-            .sink { [weak self] _ in self?.updateBadge() }
-            .store(in: &cancellables)
-        appDelegate.$serverStatus
-            .sink { [weak self] _ in self?.updateBadge() }
-            .store(in: &cancellables)
-        appDelegate.$serverError
-            .sink { [weak self] _ in self?.updateBadge() }
-            .store(in: &cancellables)
-        appDelegate.$modelLoadError
-            .sink { [weak self] _ in self?.updateBadge() }
-            .store(in: &cancellables)
-        appDelegate.$permissionStatus
-            .sink { [weak self] _ in self?.updateBadge() }
-            .store(in: &cancellables)
-        appDelegate.$hotkeyMonitorActive
-            .sink { [weak self] _ in self?.updateBadge() }
+        appDelegate.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.updateBadge()
+                }
+            }
             .store(in: &cancellables)
     }
 
