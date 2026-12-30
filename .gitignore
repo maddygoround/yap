@@ -5,6 +5,7 @@ Vendor/
 Sources/CTinyASR/include/tinyasr.h
 .DS_Store
 .superpowers/
+docs/superpowers/
 .worktrees/
 .vscode/
 .impeccable/
