@@ -8,7 +8,7 @@
 
 **Tech Stack:** Swift 6.1, SwiftUI, AppKit (`NSPanel`, `NSStatusItem`, `NSWindow`), CoreGraphics, `iconutil`, Swift Testing (`import Testing`).
 
-**Spec:** [2026-12-30-yap-monochrome-ui-design.md](file:///Users/m.rathod/Documents/Projects/yap/docs/superpowers/specs/2026-12-30-yap-monochrome-ui-design.md)
+**Spec:** [2026-12-30-yap-monochrome-ui-design.md](../specs/2026-12-30-yap-monochrome-ui-design.md)
 
 ## Global Constraints
 

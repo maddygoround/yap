@@ -1,16 +1,37 @@
-# yap
+# yap.
 
-Local macOS menu-bar dictation and an optional loopback HTTP/WebSocket transcription API powered by [tinyasr](https://github.com/dkaraush/tinyasr) (Silero VAD + CTC beam search).
+100% local, open-source macOS dictation powered by [tinyasr](https://github.com/dkaraush/tinyasr) (Silero VAD + CTC beam search).
 
-Everything runs on-device with no cloud requests once the models are present. By default, `Yap.app` listens for **Right Option (`⌥`)** in hold mode (configurable in Settings), shows a minimal floating pill above fullscreen windows, and pastes punctuated text at the cursor while restoring your previous clipboard.
+Zero cloud calls. Zero accounts. Zero telemetry, crash pings, or analytics. Everything stays on your Mac.
 
-## Prerequisites
+- **Self-contained 36 MB download:** Ships with 4 offline languages bundled right inside `Yap.app` (`en`, `es`, `it`, `pt`) — no extra model downloads after install.
+- **Minimal monochrome Whisper Ribbon:** A compact `142×30pt` floating ribbon tracks your voice smoothly at 60–120 Hz without stealing window focus, then pastes punctuated text at your cursor and restores your clipboard.
+- **Your shortcut, your way:** Defaults to **Right Option (`⌥`)** in hold mode; customize to any modifier, key combo, or F-key (Hold or Toggle) during the 3-step setup or anytime in Settings. `Esc` cancels at any time.
+- **Two permissions only:** Microphone (hear your voice locally) and Accessibility (global shortcut + cursor paste).
 
-- macOS 15.0 or later
+## Download
+
+Grab the latest macOS Apple Silicon (macOS 15+) installer from [GitHub Releases](https://github.com/maddygoround/yap/releases/latest) (`Yap-0.1.0-arm64.dmg`), drag `Yap.app` to **Applications**, and verify the SHA-256 checksum if you like:
+
+```bash
+shasum -a 256 -c Yap-0.1.0-arm64.dmg.sha256
+```
+
+> **Note on ad-hoc signed releases (macOS 15+):** Until `yap` is signed with an Apple Developer ID certificate, macOS may block the first launch of a browser-downloaded build. After dragging `Yap.app` to Applications, either open **System Settings → Privacy & Security → Open Anyway**, or run:
+>
+> ```bash
+> xattr -cr /Applications/Yap.app
+> ```
+
+## Build From Source
+
+### Prerequisites
+
+- macOS 15.0 or later (Apple Silicon)
 - Swift 6.1+ (Xcode Command Line Tools)
 - `rustc` and `cargo` (to build the pinned `libtinyasr.a` static library)
 
-## Quick Start
+### Quick Start
 
 ```bash
 # 1. Build the pinned libtinyasr.a static library and C header
@@ -19,83 +40,51 @@ Everything runs on-device with no cloud requests once the models are present. By
 # 2. Run the test suite
 swift test
 
-# 3. Download models and try the CLI
-swift run yap model download
-swift run yap transcribe path/to/audio.wav --lang en
-
-# 4. Build and sign the self-contained app bundle (dist/Yap.app)
+# 3. Build and verify the self-contained app bundle (dist/Yap.app)
 ./scripts/bundle-app.sh
 
-# 5. Launch the menu-bar app
+# 4. Launch yap
 open dist/Yap.app
+
+# Optional: package a compressed monochrome .dmg + .sha256
+./scripts/build-dmg.sh
 ```
 
-Default models (`en-es-it-pt.tzf` and `silero_vad.onnx`) are cached in `~/Library/Application Support/yap/models` (override with `YAP_MODELS_DIR`). `./scripts/bundle-app.sh` copies them uncompressed into `dist/Yap.app/Contents/Resources/models/` so `Yap.app` runs completely offline with zero-copy loading.
+Default models (`en-es-it-pt.tzf` and `silero_vad.onnx`) are cached in `~/Library/Application Support/yap/models` (override with `YAP_MODELS_DIR`). `./scripts/bundle-app.sh` copies them directly into `dist/Yap.app/Contents/Resources/models/` so `Yap.app` runs completely offline.
 
 ## CLI Usage
 
-```bash
-yap model download [--dir <path>]
-yap transcribe <file.wav> [--lang <code>] [--beam <n>] [--json]
-yap serve [--port <n>] [--para <path>]
-yap stream <file.wav> [--url <ws-url>] [--realtime]
-```
-
-Supported languages in the default pack: `en`, `es`, `it`, `pt`.
-
-## Local HTTP & WebSocket API
-
-The API binds exclusively to `127.0.0.1` (default port `18456`) and rejects requests with non-loopback `Host` headers or browser `Origin` headers.
-
-In `Yap.app`, the API is **OFF by default**. Turn on **Enable Local HTTP Service** in Settings to expose it while continuing to use hotkey dictation, or run it standalone with `swift run yap serve`.
+`yap` also includes a standalone CLI and loopback (`127.0.0.1`) HTTP/WebSocket server for local scripting:
 
 ```bash
-# Health check
-curl http://127.0.0.1:18456/v1/health
-
-# Loaded model metadata
-curl http://127.0.0.1:18456/v1/models
-
-# Batch transcription (WAV or raw PCM with Content-Type: application/octet-stream)
-curl -X POST --data-binary @clip.wav \
-  -H "Content-Type: audio/wav" \
-  "http://127.0.0.1:18456/v1/transcribe?lang=en"
-
-# Streaming WebSocket transcription
-swift run yap stream clip.wav --url "ws://127.0.0.1:18456/v1/stream?lang=en" --realtime
+swift run yap model download [--dir <path>]
+swift run yap transcribe path/to/audio.wav --lang en [--beam <n>] [--json]
+swift run yap serve [--port 18456]
+swift run yap stream path/to/audio.wav --url ws://127.0.0.1:18456/v1/stream?lang=en --realtime
 ```
 
-## Persistent Local Code Signing
+Supported languages in the bundled pack: `en`, `es`, `it`, `pt`.
 
-Ad-hoc signed rebuilds get a new cdhash, so macOS resets Accessibility permission after each rebuild. Create and trust a local `"Yap Local Dev"` certificate once in your login Keychain:
+## Persistent Local Code Signing (Optional)
+
+Ad-hoc signed rebuilds generate a new signature hash each build, so macOS resets Accessibility permission across local rebuilds. To keep permissions persistent while developing locally, create a self-signed `"Yap Local Dev"` certificate once in your login Keychain:
 
 ```bash
 ./scripts/setup-local-cert.sh
 ```
 
-`./scripts/bundle-app.sh` automatically signs with `"Yap Local Dev"` when present, uses `CODESIGN_IDENTITY` when set, and falls back to ad-hoc (`-`) otherwise.
-
-Grant **Microphone** and **Accessibility** access to `Yap` in System Settings on first launch.
+Both `./scripts/bundle-app.sh` and `./scripts/build-dmg.sh` automatically pick up `"Yap Local Dev"` when present, use `CODESIGN_IDENTITY` when set, and fall back to ad-hoc (`-`) otherwise.
 
 ## Release Signing & Notarization
 
-`Resources/Yap.entitlements` enables only `com.apple.security.device.audio-input` and `scripts/bundle-app.sh` signs with Hardened Runtime (`--options runtime`). To produce a notarized release build with a Developer ID certificate:
+`Resources/Yap.entitlements` requests only `com.apple.security.device.audio-input`, and `./scripts/bundle-app.sh` signs with Hardened Runtime (`--options runtime`). With a `Developer ID Application` certificate and a `notarytool` keychain profile stored:
 
 ```bash
-export CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)"
-./scripts/bundle-app.sh
-
-# Re-sign with a secure timestamp for notarization
-codesign --force --options runtime --timestamp \
-  --entitlements Resources/Yap.entitlements \
-  -s "$CODESIGN_IDENTITY" \
-  dist/Yap.app
-
-ditto -c -k --keepParent dist/Yap.app dist/Yap.zip
-xcrun notarytool submit dist/Yap.zip \
-  --apple-id "$APPLE_ID" \
-  --team-id "$APPLE_TEAM_ID" \
-  --password "$APP_SPECIFIC_PASSWORD" \
-  --wait
-xcrun stapler staple dist/Yap.app
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+NOTARY_KEYCHAIN_PROFILE="yap-notary" \
+./scripts/build-dmg.sh
 ```
+
+## License
+
+MIT License — see [LICENSE](LICENSE). Third-party open-source attributions (`tinyasr`, Silero VAD, SwiftNIO) are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
