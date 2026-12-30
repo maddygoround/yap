@@ -455,6 +455,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
                     return
                 }
 
+                guard !serverNeedsReconcile,
+                      settings.httpApiEnabled,
+                      settings.httpPort == port,
+                      desiredServerGeneration == generation
+                else {
+                    serverBox.clearStarting(candidate)
+                    await Self.stopOffMainActor(candidate)
+                    if !settings.httpApiEnabled {
+                        serverStatus = .stopped
+                    }
+                    continue
+                }
+
                 guard serverBox.finishStarting(candidate) else {
                     await Self.stopOffMainActor(candidate)
                     serverStatus = .stopped
@@ -466,6 +479,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             } catch {
                 serverBox.clearStarting(candidate)
                 await Self.stopOffMainActor(candidate)
+                guard !Task.isCancelled else {
+                    serverStatus = .stopped
+                    return
+                }
+                guard !serverNeedsReconcile,
+                      settings.httpApiEnabled,
+                      settings.httpPort == port,
+                      desiredServerGeneration == generation
+                else {
+                    if !settings.httpApiEnabled {
+                        serverError = nil
+                        serverStatus = .stopped
+                    }
+                    continue
+                }
                 lastFailedServerGeneration = generation
                 serverStatus = .stopped
                 serverError = "Could not listen on 127.0.0.1:\(port): \(error.localizedDescription)"

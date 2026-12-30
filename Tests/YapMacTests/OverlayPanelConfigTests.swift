@@ -37,4 +37,18 @@ struct OverlayPanelConfigTests {
         panel.update(state: .idle, language: "en")
         #expect(panel.isVisible == false)
     }
+
+    @Test
+    func waveformBarHeightReactsClearlyToTypicalSpeechRMS() {
+        let resting = OverlayPanel.waveformBarHeight(for: 0.0, multiplier: 1.0)
+        let speech = OverlayPanel.waveformBarHeight(for: 0.08, multiplier: 1.0)
+        let loud = OverlayPanel.waveformBarHeight(for: 1.0, multiplier: 1.0)
+
+        #expect(resting == OverlayPanel.waveformRestingBarHeight)
+        #expect(OverlayPanel.waveformBarHeight(for: -0.2, multiplier: 1.0) == OverlayPanel.waveformRestingBarHeight)
+        #expect(OverlayPanel.waveformBarHeight(for: .nan, multiplier: 1.0) == OverlayPanel.waveformRestingBarHeight)
+        #expect(speech > resting + 6.0)
+        #expect(speech < OverlayPanel.waveformMaxBarHeight)
+        #expect(loud == OverlayPanel.waveformMaxBarHeight)
+    }
 }

@@ -22,16 +22,19 @@ private struct WaveformView: View {
     private static let multipliers: [CGFloat] = [0.45, 0.82, 1.0, 0.76, 0.5]
 
     var body: some View {
-        let clamped = CGFloat(min(max(audioLevel, 0), 1))
+        let level = OverlayPanel.normalizedWaveformLevel(for: audioLevel)
         HStack(spacing: 2.5) {
             ForEach(Self.multipliers.indices, id: \.self) { index in
-                let barHeight = 4 + (12 * clamped * Self.multipliers[index])
+                let barHeight = OverlayPanel.waveformBarHeight(
+                    for: audioLevel,
+                    multiplier: Self.multipliers[index]
+                )
                 Capsule()
-                    .fill(Color.white.opacity(0.65 + (0.35 * Double(clamped))))
+                    .fill(Color.white.opacity(0.65 + (0.35 * Double(level))))
                     .frame(width: 2.5, height: barHeight)
             }
         }
-        .frame(height: 16)
+        .frame(height: OverlayPanel.waveformMaxBarHeight)
         .animation(.easeOut(duration: 0.12), value: audioLevel)
     }
 }
@@ -148,6 +151,10 @@ private struct OverlayCapsuleView: View {
 }
 
 public final class OverlayPanel: NSPanel {
+    public nonisolated static let waveformRestingBarHeight: CGFloat = 4
+    public nonisolated static let waveformMaxBarHeight: CGFloat = 16
+    private nonisolated static let waveformGain: Float = 6.0
+
     private static let bottomMargin: CGFloat = 24
     private static let minWidth: CGFloat = 148
     private static let maxWidth: CGFloat = 520
@@ -176,6 +183,18 @@ public final class OverlayPanel: NSPanel {
         self.hostingView.wantsLayer = true
         self.hostingView.layer?.backgroundColor = NSColor.clear.cgColor
         self.contentView = hostingView
+    }
+
+    public nonisolated static func normalizedWaveformLevel(for rms: Float) -> CGFloat {
+        let safeRMS = rms.isFinite ? max(rms, 0) : 0
+        return CGFloat(min(safeRMS * waveformGain, 1.0).squareRoot())
+    }
+
+    public nonisolated static func waveformBarHeight(for rms: Float, multiplier: CGFloat) -> CGFloat {
+        let level = normalizedWaveformLevel(for: rms)
+        let clampedMultiplier = min(max(multiplier, 0), 1)
+        let travel = waveformMaxBarHeight - waveformRestingBarHeight
+        return waveformRestingBarHeight + (travel * level * clampedMultiplier)
     }
 
     public static func makePanel() -> OverlayPanel {
