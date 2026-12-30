@@ -3,6 +3,7 @@ import Foundation
 import NIOCore
 import NIOHTTP1
 import NIOPosix
+import NIOWebSocket
 import YapEngine
 
 public enum YapServerError: Error, LocalizedError, Equatable {
@@ -128,8 +129,37 @@ public final class YapServer: @unchecked Sendable {
         maxUploadBytes: Int,
         transcriptionQueue: DispatchQueue
     ) -> EventLoopFuture<Void> {
-        channel.pipeline.configureHTTPServerPipeline(
+        let upgradeState = ChannelUpgradeState()
+        channel.closeFuture.whenComplete { _ in
+            upgradeState.releaseAcceptedIfUnused()
+        }
+
+        let upgrader = NIOWebSocketServerUpgrader(
+            maxFrameSize: WebSocketHandler.maxFrameBytes,
+            shouldUpgrade: { channel, head in
+                WebSocketHandler.shouldUpgrade(
+                    channel: channel,
+                    head: head,
+                    models: models,
+                    sessionLimiter: sessionLimiter,
+                    upgradeState: upgradeState
+                )
+            },
+            upgradePipelineHandler: { channel, _ in
+                WebSocketHandler.upgradePipeline(
+                    channel: channel,
+                    models: models,
+                    upgradeState: upgradeState
+                )
+            }
+        )
+
+        return channel.pipeline.configureHTTPServerPipeline(
             withPipeliningAssistance: true,
+            withServerUpgrade: (
+                upgraders: [upgrader],
+                completionHandler: { _ in }
+            ),
             withErrorHandling: true
         ).flatMapThrowing {
             try channel.pipeline.syncOperations.addHandler(
@@ -137,8 +167,10 @@ public final class YapServer: @unchecked Sendable {
                     models: models,
                     sessionLimiter: sessionLimiter,
                     maxUploadBytes: maxUploadBytes,
-                    transcriptionQueue: transcriptionQueue
-                )
+                    transcriptionQueue: transcriptionQueue,
+                    upgradeState: upgradeState
+                ),
+                name: HTTPHandler.handlerName
             )
         }
     }

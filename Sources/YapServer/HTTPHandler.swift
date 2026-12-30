@@ -3,6 +3,7 @@ import Foundation
 import NIOCore
 import NIOFoundationCompat
 import NIOHTTP1
+import NIOWebSocket
 import YapEngine
 
 private struct HealthResponse: Encodable {
@@ -66,22 +67,27 @@ final class HTTPHandler: ChannelInboundHandler, RemovableChannelHandler {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
 
+    static let handlerName = "yap.http"
+
     private let models: YapModels
     private let sessionLimiter: SessionLimiter
     private let maxUploadBytes: Int
     private let transcriptionQueue: DispatchQueue
+    private let upgradeState: ChannelUpgradeState
     private var state: RequestState = .idle
 
     init(
         models: YapModels,
         sessionLimiter: SessionLimiter,
         maxUploadBytes: Int,
-        transcriptionQueue: DispatchQueue
+        transcriptionQueue: DispatchQueue,
+        upgradeState: ChannelUpgradeState
     ) {
         self.models = models
         self.sessionLimiter = sessionLimiter
         self.maxUploadBytes = maxUploadBytes
         self.transcriptionQueue = transcriptionQueue
+        self.upgradeState = upgradeState
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -103,6 +109,9 @@ final class HTTPHandler: ChannelInboundHandler, RemovableChannelHandler {
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
+        if error is NIOWebSocketUpgradeError {
+            return
+        }
         state = .ignoringAndClosing
         context.close(promise: nil)
     }
@@ -177,6 +186,41 @@ final class HTTPHandler: ChannelInboundHandler, RemovableChannelHandler {
             }
             prepareTranscribe(head: head, queryItems: components.queryItems ?? [], keepAlive: keepAlive, context: context)
 
+        case "/v1/stream":
+            if let rejection = upgradeState.takeRejection() {
+                let allowHeader: String? = rejection.status == .methodNotAllowed ? "GET" : nil
+                rejectImmediately(
+                    status: rejection.status,
+                    message: rejection.message,
+                    allowHeader: allowHeader,
+                    context: context
+                )
+                return
+            }
+            guard head.method == .GET else {
+                rejectImmediately(
+                    status: .methodNotAllowed,
+                    message: "Method not allowed",
+                    allowHeader: "GET",
+                    context: context
+                )
+                return
+            }
+            switch StreamConfig.parse(models: models, queryItems: components.queryItems ?? []) {
+            case .success:
+                rejectImmediately(
+                    status: .badRequest,
+                    message: "Expected valid WebSocket upgrade request",
+                    context: context
+                )
+            case .failure(let error):
+                rejectImmediately(
+                    status: error.status,
+                    message: error.message,
+                    context: context
+                )
+            }
+
         default:
             state = .ready(.json(status: .notFound, body: Self.encodeError("Not found"), keepAlive: keepAlive))
         }
@@ -224,38 +268,12 @@ final class HTTPHandler: ChannelInboundHandler, RemovableChannelHandler {
         queryItems: [URLQueryItem],
         keepAlive: Bool
     ) -> Result<TranscribeRequest, RequestValidationError> {
-        let rawLang: String
-        if let langItem = queryItems.first(where: { $0.name == "lang" }) {
-            rawLang = langItem.value ?? ""
-        } else {
-            rawLang = "en"
-        }
-
-        let language: String
-        do {
-            language = try models.validateLanguage(rawLang)
-        } catch {
-            return .failure(RequestValidationError(status: .badRequest, message: error.localizedDescription))
-        }
-
-        let beam: UInt32
-        if let beamItem = queryItems.first(where: { $0.name == "beam" }) {
-            guard let rawBeam = beamItem.value, let parsed = UInt32(rawBeam), parsed > 0 else {
-                return .failure(RequestValidationError(status: .badRequest, message: "Invalid beam parameter"))
-            }
-            beam = parsed
-        } else {
-            beam = 4
-        }
-
-        let sampleFormat: AudioSampleFormat
-        if let formatItem = queryItems.first(where: { $0.name == "format" }) {
-            guard let rawFormat = formatItem.value, let parsed = AudioSampleFormat(rawValue: rawFormat) else {
-                return .failure(RequestValidationError(status: .badRequest, message: "Unsupported format parameter"))
-            }
-            sampleFormat = parsed
-        } else {
-            sampleFormat = .pcmF32LE
+        let streamConfig: StreamConfig
+        switch StreamConfig.parse(models: models, queryItems: queryItems) {
+        case .success(let parsed):
+            streamConfig = parsed
+        case .failure(let error):
+            return .failure(error)
         }
 
         let contentTypes = headers["Content-Type"]
@@ -275,7 +293,7 @@ final class HTTPHandler: ChannelInboundHandler, RemovableChannelHandler {
         case "audio/wav":
             inputKind = .wav
         case "application/octet-stream":
-            inputKind = .rawPCM(sampleFormat)
+            inputKind = .rawPCM(streamConfig.format)
         default:
             return .failure(RequestValidationError(
                 status: .badRequest,
@@ -290,8 +308,8 @@ final class HTTPHandler: ChannelInboundHandler, RemovableChannelHandler {
             : nil
 
         return .success(TranscribeRequest(
-            language: language,
-            beam: beam,
+            language: streamConfig.language,
+            beam: streamConfig.beam,
             inputKind: inputKind,
             context: contextBias,
             keepAlive: keepAlive
@@ -388,6 +406,7 @@ final class HTTPHandler: ChannelInboundHandler, RemovableChannelHandler {
     private func rejectImmediately(
         status: HTTPResponseStatus,
         message: String,
+        allowHeader: String? = nil,
         context: ChannelHandlerContext
     ) {
         state = .ignoringAndClosing
@@ -396,6 +415,7 @@ final class HTTPHandler: ChannelInboundHandler, RemovableChannelHandler {
             status: status,
             body: Self.encodeError(message),
             keepAlive: false,
+            allowHeader: allowHeader,
             closeAfterWrite: true
         )
     }
@@ -481,9 +501,4 @@ final class HTTPHandler: ChannelInboundHandler, RemovableChannelHandler {
             }
         }
     }
-}
-
-private struct RequestValidationError: Error {
-    let status: HTTPResponseStatus
-    let message: String
 }
