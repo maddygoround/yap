@@ -130,6 +130,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         dictationController?.cancel()
     }
 
+    func setRecordingShortcut(_ isRecording: Bool) {
+        if isRecording && dictationState.isActiveSession {
+            dictationController?.cancel()
+        }
+        hotkeyMonitor?.setPaused(isRecording)
+    }
+
     func refreshPermissions() {
         let newStatus = permissions.status()
         if permissionStatus != newStatus {
@@ -287,7 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             self.dictationController = controller
 
             let monitor = HotkeyMonitor(
-                preset: settings.hotkey,
+                shortcut: settings.shortcut,
                 triggerMode: settings.triggerMode,
                 onTapDisabledPermanently: { [weak self] reason in
                     guard let self else { return }
@@ -467,11 +474,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
             }
             .store(in: &cancellables)
 
-        settings.$hotkey
+        settings.$shortcut
             .combineLatest(settings.$triggerMode)
             .dropFirst()
-            .sink { [weak self] preset, triggerMode in
-                self?.hotkeyMonitor?.updateConfiguration(preset: preset, triggerMode: triggerMode)
+            .sink { [weak self] shortcut, triggerMode in
+                self?.hotkeyMonitor?.updateConfiguration(shortcut: shortcut, triggerMode: triggerMode)
             }
             .store(in: &cancellables)
     }

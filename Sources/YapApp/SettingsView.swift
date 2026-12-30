@@ -39,7 +39,7 @@ struct SettingsView: View {
                     title: "Dictation",
                     isSelected: selectedSection == .dictation
                 ) {
-                    Text(hotkeySymbol(settings.hotkey))
+                    Text(settings.shortcut.sidebarToken)
                         .font(.system(size: 12, weight: .medium, design: .monospaced))
                         .foregroundStyle(.secondary)
                 } action: {
@@ -102,15 +102,11 @@ struct SettingsView: View {
 
             hairlineHorizontal
 
-            settingRow(title: "Trigger key") {
-                Picker("", selection: $settings.hotkey) {
-                    ForEach(HotkeyPreset.allCases, id: \.self) { preset in
-                        Text(preset.displayName).tag(preset)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(width: 164, alignment: .trailing)
+            settingRow(title: "Shortcut", subtitle: "Modifier, key combo, or F-key") {
+                ShortcutRecorderView(
+                    shortcut: $settings.shortcut,
+                    onRecordingChanged: appDelegate.setRecordingShortcut
+                )
             }
 
             hairlineHorizontal
@@ -514,17 +510,6 @@ struct SettingsView: View {
             return "Passive listener active"
         case .inactive:
             return "Enable access to activate shortcut"
-        }
-    }
-
-    private func hotkeySymbol(_ preset: HotkeyPreset) -> String {
-        switch preset {
-        case .rightOption, .leftOption:
-            return "⌥"
-        case .rightCommand:
-            return "⌘"
-        case .control:
-            return "⌃"
         }
     }
 
