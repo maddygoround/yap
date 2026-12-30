@@ -42,6 +42,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/models"
 cp "$EXECUTABLE" "$APP_BUNDLE/Contents/MacOS/YapApp"
 chmod +x "$APP_BUNDLE/Contents/MacOS/YapApp"
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+swift "$ROOT_DIR/scripts/generate-icon.swift" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 for model_file in "${REQUIRED_MODELS[@]}"; do
   cp "$MODELS_DIR/$model_file" "$APP_BUNDLE/Contents/Resources/models/$model_file"

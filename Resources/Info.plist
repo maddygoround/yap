@@ -8,6 +8,8 @@
     <string>Yap</string>
     <key>CFBundleExecutable</key>
     <string>YapApp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.yap.dictation</string>
     <key>CFBundleInfoDictionaryVersion</key>
