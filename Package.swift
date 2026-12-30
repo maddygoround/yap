@@ -11,6 +11,7 @@ let package = Package(
     platforms: [.macOS(.v15)],
     products: [
         .executable(name: "yap", targets: ["YapCLI"]),
+        .executable(name: "YapApp", targets: ["YapApp"]),
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.106.1"),
@@ -71,6 +72,10 @@ let package = Package(
         .testTarget(
             name: "YapMacTests",
             dependencies: ["YapMac"]
+        ),
+        .executableTarget(
+            name: "YapApp",
+            dependencies: ["YapEngine", "YapServer", "YapMac"]
         ),
     ]
 )

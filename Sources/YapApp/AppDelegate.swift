@@ -1,0 +1,481 @@
+import AppKit
+import AVFoundation
+import Combine
+import Foundation
+import SwiftUI
+import YapEngine
+import YapMac
+import YapServer
+
+enum LocalServerStatus: Equatable {
+    case stopped
+    case starting
+    case running(port: Int)
+}
+
+private final class SelectedLanguageBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var language: String
+
+    init(language: String) {
+        self.language = language
+    }
+
+    func get() -> String {
+        lock.withLock { language }
+    }
+
+    func set(_ value: String) {
+        lock.withLock { language = value }
+    }
+}
+
+private final class ServerLifecycleBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeServer: YapServer?
+    private var startingServer: YapServer?
+    private var terminating = false
+
+    func beginStarting(_ server: YapServer) -> Bool {
+        lock.withLock {
+            guard !terminating else { return false }
+            startingServer = server
+            return true
+        }
+    }
+
+    func finishStarting(_ server: YapServer) -> Bool {
+        lock.withLock {
+            if startingServer === server {
+                startingServer = nil
+            }
+            guard !terminating else { return false }
+            activeServer = server
+            return true
+        }
+    }
+
+    func clearStarting(_ server: YapServer) {
+        lock.withLock {
+            if startingServer === server {
+                startingServer = nil
+            }
+        }
+    }
+
+    func takeActive() -> YapServer? {
+        lock.withLock {
+            let current = activeServer
+            activeServer = nil
+            return current
+        }
+    }
+
+    func beginTermination() -> [YapServer] {
+        lock.withLock {
+            terminating = true
+            var servers: [YapServer] = []
+            if let activeServer {
+                servers.append(activeServer)
+                self.activeServer = nil
+            }
+            if let startingServer {
+                servers.append(startingServer)
+                self.startingServer = nil
+            }
+            return servers
+        }
+    }
+}
+
+private extension DictationState {
+    var isActiveSession: Bool {
+        switch self {
+        case .listening, .finalizing:
+            return true
+        case .idle, .cancelled, .error:
+            return false
+        }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+    let settings = AppSettings()
+    let permissions = PermissionService()
+
+    @Published private(set) var supportedLanguages: [String] = [AppSettings.defaultLanguage]
+    @Published private(set) var modelLoadError: String?
+    @Published private(set) var dictationState: DictationState = .idle
+    @Published private(set) var serverStatus: LocalServerStatus = .stopped
+    @Published private(set) var serverError: String?
+    @Published private(set) var permissionStatus = PermissionStatus(
+        microphoneGranted: false,
+        accessibilityGranted: false
+    )
+    @Published private(set) var canRequestMicrophone = false
+    @Published private(set) var hotkeyMonitorActive = false
+
+    private let overlayPanel = OverlayPanel.makePanel()
+    private let languageBox = SelectedLanguageBox(language: AppSettings.defaultLanguage)
+    private let serverBox = ServerLifecycleBox()
+
+    private var models: YapModels?
+    private var hotkeyMonitor: HotkeyMonitor?
+    private var dictationController: DictationController?
+    private var statusBarController: StatusBarController?
+    private var settingsWindow: NSWindow?
+    private var cancellables = Set<AnyCancellable>()
+
+    private var activeSessionLanguage: String = AppSettings.defaultLanguage
+    private var wasDictationActive = false
+    private var desiredServerGeneration: UInt64 = 0
+    private var lastFailedServerGeneration: UInt64?
+    private var serverNeedsReconcile = false
+    private var serverTransitionTask: Task<Void, Never>?
+
+    var hasLoadedModels: Bool {
+        models != nil
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        refreshPermissions()
+        loadModelsAndConfigureDictation()
+        observeSettings()
+        statusBarController = StatusBarController(appDelegate: self)
+
+        if settings.httpApiEnabled && models != nil {
+            desiredServerGeneration &+= 1
+            requestServerReconcile()
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        hotkeyMonitor?.stop()
+        overlayPanel.orderOut(nil)
+        serverTransitionTask?.cancel()
+
+        let serversToStop = serverBox.beginTermination()
+        guard !serversToStop.isEmpty else { return }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached {
+            for server in serversToStop {
+                await server.stop()
+            }
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + .seconds(2))
+    }
+
+    func toggleDictation() {
+        guard let dictationController else { return }
+        switch dictationState {
+        case .listening:
+            dictationController.stop()
+        case .finalizing:
+            break
+        case .idle, .cancelled, .error:
+            dictationController.start()
+        }
+    }
+
+    func cancelDictation() {
+        dictationController?.cancel()
+    }
+
+    func toggleHTTPApi() {
+        guard models != nil else { return }
+        settings.httpApiEnabled.toggle()
+    }
+
+    func retryServer() {
+        guard models != nil, settings.httpApiEnabled else { return }
+        lastFailedServerGeneration = nil
+        serverError = nil
+        desiredServerGeneration &+= 1
+        requestServerReconcile()
+    }
+
+    func refreshPermissions() {
+        permissionStatus = permissions.status()
+        canRequestMicrophone = AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
+        if permissionStatus.accessibilityGranted {
+            ensureHotkeyMonitorRunning()
+        }
+    }
+
+    func requestMicrophonePermission() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.permissions.requestMicrophone()
+            self.refreshPermissions()
+        }
+    }
+
+    func openMicrophoneSettings() {
+        permissions.openMicrophoneSettings()
+    }
+
+    func openAccessibilitySettings() {
+        permissions.openAccessibilitySettings()
+    }
+
+    func openSettings() {
+        refreshPermissions()
+        if let settingsWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            settingsWindow.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let rootView = SettingsView(appDelegate: self, settings: settings)
+        let hostingController = NSHostingController(rootView: rootView)
+        let window = NSWindow(contentViewController: hostingController)
+        window.title = "yap Settings"
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 460, height: 610))
+        window.center()
+        settingsWindow = window
+
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func quit() {
+        NSApp.terminate(nil)
+    }
+
+    private func loadModelsAndConfigureDictation() {
+        do {
+            let paths = try ModelManager().resolveModels(bundleResourceURL: Bundle.main.resourceURL)
+            let loadedModels = try YapModels(paths: paths)
+            self.models = loadedModels
+            self.modelLoadError = nil
+
+            let languages = loadedModels.supportedLanguages.isEmpty
+                ? [AppSettings.defaultLanguage]
+                : loadedModels.supportedLanguages
+            self.supportedLanguages = languages
+
+            let resolvedLanguage = (try? loadedModels.validateLanguage(settings.language)) ?? languages[0]
+            if settings.language != resolvedLanguage {
+                settings.language = resolvedLanguage
+            }
+            languageBox.set(resolvedLanguage)
+            activeSessionLanguage = resolvedLanguage
+
+            let languageBox = self.languageBox
+            let controller = DictationController(
+                permissions: permissions,
+                audioCapture: MicCapture(),
+                textInserter: TextInserter(),
+                sessionFactory: {
+                    try YapSession(models: loadedModels, language: languageBox.get())
+                }
+            )
+            controller.onStateChange = { [weak self] newState in
+                self?.handleDictationStateChange(newState)
+            }
+            self.dictationController = controller
+
+            let monitor = HotkeyMonitor(
+                preset: settings.hotkey,
+                triggerMode: settings.triggerMode,
+                onAction: { [weak self] action in
+                    self?.dictationController?.handle(action)
+                }
+            )
+            self.hotkeyMonitor = monitor
+            ensureHotkeyMonitorRunning()
+        } catch {
+            self.models = nil
+            self.modelLoadError = error.localizedDescription
+            self.hotkeyMonitorActive = false
+        }
+    }
+
+    private func ensureHotkeyMonitorRunning() {
+        guard let hotkeyMonitor else {
+            hotkeyMonitorActive = false
+            return
+        }
+        hotkeyMonitorActive = hotkeyMonitor.start()
+    }
+
+    private func handleDictationStateChange(_ newState: DictationState) {
+        let wasActive = wasDictationActive
+        let isActive = newState.isActiveSession
+        wasDictationActive = isActive
+
+        if !wasActive, case .listening = newState {
+            activeSessionLanguage = languageBox.get()
+        }
+
+        dictationState = newState
+        overlayPanel.update(
+            state: newState,
+            language: isActive ? activeSessionLanguage : settings.language
+        )
+
+        if wasActive && !isActive {
+            hotkeyMonitor?.notifySessionEndedExternally()
+        }
+    }
+
+    private func observeSettings() {
+        settings.$language
+            .removeDuplicates()
+            .sink { [weak self] newLanguage in
+                guard let self else { return }
+                let resolved: String
+                if let models = self.models {
+                    resolved = (try? models.validateLanguage(newLanguage)) ?? self.supportedLanguages[0]
+                    if resolved != newLanguage {
+                        self.settings.language = resolved
+                        return
+                    }
+                } else {
+                    resolved = newLanguage
+                }
+                self.languageBox.set(resolved)
+                if !self.dictationState.isActiveSession {
+                    self.activeSessionLanguage = resolved
+                }
+            }
+            .store(in: &cancellables)
+
+        settings.$hotkey
+            .combineLatest(settings.$triggerMode)
+            .dropFirst()
+            .sink { [weak self] preset, triggerMode in
+                self?.hotkeyMonitor?.updateConfiguration(preset: preset, triggerMode: triggerMode)
+            }
+            .store(in: &cancellables)
+
+        settings.$httpApiEnabled
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                if !enabled {
+                    self.serverError = nil
+                    self.lastFailedServerGeneration = nil
+                }
+                self.desiredServerGeneration &+= 1
+                self.requestServerReconcile()
+            }
+            .store(in: &cancellables)
+
+        settings.$httpPort
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.desiredServerGeneration &+= 1
+                self.lastFailedServerGeneration = nil
+                if self.settings.httpApiEnabled {
+                    self.requestServerReconcile()
+                } else {
+                    self.serverError = nil
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func requestServerReconcile() {
+        serverNeedsReconcile = true
+        guard serverTransitionTask == nil else { return }
+
+        serverTransitionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.serverTransitionTask = nil }
+            await self.runServerReconcileLoop()
+        }
+    }
+
+    private func runServerReconcileLoop() async {
+        while serverNeedsReconcile && !Task.isCancelled {
+            serverNeedsReconcile = false
+            let enabled = settings.httpApiEnabled
+            let port = settings.httpPort
+            let generation = desiredServerGeneration
+
+            guard enabled, let models else {
+                serverError = nil
+                lastFailedServerGeneration = nil
+                if let active = serverBox.takeActive() {
+                    await Self.stopOffMainActor(active)
+                }
+                serverStatus = .stopped
+                continue
+            }
+
+            if case .running(let activePort) = serverStatus, activePort == port {
+                serverError = nil
+                continue
+            }
+
+            if lastFailedServerGeneration == generation {
+                continue
+            }
+
+            serverStatus = .starting
+            serverError = nil
+
+            if let active = serverBox.takeActive() {
+                await Self.stopOffMainActor(active)
+            }
+
+            guard !Task.isCancelled && !serverNeedsReconcile else {
+                continue
+            }
+
+            let candidate = YapServer(models: models, port: port)
+            guard serverBox.beginStarting(candidate) else {
+                serverStatus = .stopped
+                return
+            }
+
+            do {
+                let boundPort = try await Task.detached {
+                    try await candidate.start()
+                }.value
+
+                guard !Task.isCancelled else {
+                    serverBox.clearStarting(candidate)
+                    await Self.stopOffMainActor(candidate)
+                    serverStatus = .stopped
+                    return
+                }
+
+                guard serverBox.finishStarting(candidate) else {
+                    await Self.stopOffMainActor(candidate)
+                    serverStatus = .stopped
+                    return
+                }
+
+                lastFailedServerGeneration = nil
+                serverStatus = .running(port: boundPort)
+            } catch {
+                serverBox.clearStarting(candidate)
+                await Self.stopOffMainActor(candidate)
+                lastFailedServerGeneration = generation
+                serverStatus = .stopped
+                serverError = "Could not listen on 127.0.0.1:\(port): \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private static func stopOffMainActor(_ server: YapServer) async {
+        await Task.detached {
+            await server.stop()
+        }.value
+    }
+}
