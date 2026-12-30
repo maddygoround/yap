@@ -36,6 +36,7 @@ private final class ActiveDictationSession: @unchecked Sendable {
 
     let id: UInt64
     private let engine: any DictationSessioning
+    private let voiceAnalyzer = VoiceAnalyzer()
     private let lock = NSLock()
     private var phase: Phase = .listening
     private var builder = TranscriptBuilder()
@@ -49,6 +50,7 @@ private final class ActiveDictationSession: @unchecked Sendable {
         samples: [Float],
         level: Float,
         on queue: DispatchQueue,
+        onTelemetry: @escaping @Sendable (VoiceTelemetry) -> Void,
         onSnapshot: @escaping @Sendable (String, String, Float) -> Void
     ) {
         lock.lock()
@@ -64,6 +66,10 @@ private final class ActiveDictationSession: @unchecked Sendable {
             onSnapshot(snapshot.committedText, snapshot.partialText, level)
         }
         lock.unlock()
+
+        let telemetry = voiceAnalyzer.analyze(samples: samples, fallbackRMS: level)
+        guard isListening() else { return }
+        onTelemetry(telemetry)
     }
 
     func beginFinalizing(
@@ -97,6 +103,10 @@ private final class ActiveDictationSession: @unchecked Sendable {
         lock.withLock { phase == .cancelled }
     }
 
+    func isListening() -> Bool {
+        lock.withLock { phase == .listening }
+    }
+
     private func applyOnQueue(_ events: [StreamEvent]) -> (committedText: String, partialText: String) {
         for event in events {
             builder.apply(event)
@@ -114,6 +124,7 @@ public final class DictationController: ObservableObject {
 
     @Published public private(set) var state: DictationState = .idle
     public var onStateChange: ((DictationState) -> Void)?
+    public var onAudioTelemetry: ((VoiceTelemetry) -> Void)?
 
     private let permissions: any PermissionChecking
     private let audioCapture: any AudioCapturing
@@ -201,6 +212,20 @@ public final class DictationController: ObservableObject {
         activeSession = session
 
         let queue = sessionQueue
+        let onTelemetry: @Sendable (VoiceTelemetry) -> Void = { [weak self] telemetry in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.activeSession?.id == session.id,
+                          session.isListening(),
+                          case .listening = self.state
+                    else {
+                        return
+                    }
+                    self.onAudioTelemetry?(telemetry)
+                }
+            }
+        }
         let onSnapshot: @Sendable (String, String, Float) -> Void = { [weak self] committed, partial, audioLevel in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -217,7 +242,13 @@ public final class DictationController: ObservableObject {
         }
         do {
             try audioCapture.start { samples, level in
-                session.enqueueAudio(samples: samples, level: level, on: queue, onSnapshot: onSnapshot)
+                session.enqueueAudio(
+                    samples: samples,
+                    level: level,
+                    on: queue,
+                    onTelemetry: onTelemetry,
+                    onSnapshot: onSnapshot
+                )
             }
         } catch {
             session.markCancelled()

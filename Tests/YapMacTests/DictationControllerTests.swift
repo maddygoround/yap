@@ -420,4 +420,67 @@ struct DictationControllerTests {
         #expect(activeMonitor.handleEvent(type: .keyDown, keyCode: kVK_Escape, flags: []) == true)
         #expect(activeActions == [.start, .cancel(swallowKey: true)])
     }
+
+    @Test @MainActor
+    func audioTelemetryDeliversImmediatelyEvenWhileEnginePushBlocks() async {
+        let audio = FakeAudioCapture()
+        let inserter = FakeTextInserter()
+        let pushStarted = DispatchSemaphore(value: 0)
+        let allowPushFinish = DispatchSemaphore(value: 0)
+
+        let session = FakeDictationSession(
+            onPush: { _, _ in
+                pushStarted.signal()
+                allowPushFinish.wait()
+                return [.partial(open: [Word(text: "delayed", start: 0, end: 0.3)], tail: [])]
+            }
+        )
+
+        var receivedTelemetry: [VoiceTelemetry] = []
+        let controller = DictationController(
+            permissions: FakePermissions(currentStatus: PermissionStatus(microphoneGranted: true, accessibilityGranted: true)),
+            audioCapture: audio,
+            textInserter: inserter,
+            sessionFactory: { session },
+            transientResetDelayNanoseconds: 10_000_000
+        )
+        controller.onAudioTelemetry = { telemetry in
+            receivedTelemetry.append(telemetry)
+        }
+
+        controller.handle(.start)
+
+        // 60 ms 200 Hz voiced wave (3 x 20ms frames)
+        let tone: [Float] = (0..<960).map { index in
+            let t = Double(index) / 16_000.0
+            return 0.09 * Float(sin(2.0 * .pi * 200.0 * t))
+        }
+        audio.emit(samples: tone, level: 0.064)
+
+        let gotTelemetryWhileBlocked = await waitUntil(timeoutNanoseconds: 500_000_000) {
+            !receivedTelemetry.isEmpty
+        }
+        #expect(gotTelemetryWhileBlocked)
+        #expect(receivedTelemetry[0].frames.count == 3)
+        #expect(receivedTelemetry[0].latestFrame.level > 0.45)
+        #expect(abs(receivedTelemetry[0].latestFrame.pitchHz - 200) < 12)
+        // Partial transcript should NOT have arrived yet because engine.push is still blocked
+        #expect(controller.state == .listening(committedText: "", partialText: "", audioLevel: 0))
+
+        allowPushFinish.signal()
+        let sawDelayedPartial = await waitUntil {
+            if case .listening(_, let partial, _) = controller.state {
+                return partial == "delayed"
+            }
+            return false
+        }
+        #expect(sawDelayedPartial)
+
+        controller.handle(.cancel(swallowKey: true))
+        let countAfterCancel = receivedTelemetry.count
+        audio.emit(samples: tone, level: 0.09)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        #expect(receivedTelemetry.count == countAfterCancel)
+        _ = pushStarted
+    }
 }
