@@ -1,0 +1,25 @@
+// swift-tools-version: 6.1
+
+import Foundation
+import PackageDescription
+
+let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+let vendorLibPath = "\(packageRoot)/Vendor/TinyASR/lib"
+
+let package = Package(
+    name: "yap",
+    platforms: [.macOS(.v15)],
+    targets: [
+        .target(
+            name: "CTinyASR",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .unsafeFlags(["-L\(vendorLibPath)", "-ltinyasr"]),
+            ]
+        ),
+        .testTarget(
+            name: "CTinyASRTests",
+            dependencies: ["CTinyASR"]
+        ),
+    ]
+)
