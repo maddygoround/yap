@@ -44,8 +44,48 @@ struct OverlayPanelConfigTests {
         panel.update(state: .cancelled(reason: "Cancelled"), language: "en")
         #expect(panel.ignoresMouseEvents == true)
 
+        panel.update(state: .error(message: "Microphone unavailable"), language: "en")
+        #expect(panel.ignoresMouseEvents == true)
+
         panel.update(state: .idle, language: "en")
         #expect(panel.isVisible == false)
+    }
+
+    @Test @MainActor
+    func detachedControlsListeningKeepsStableFrameWithoutTextResizeChurn() {
+        _ = NSApplication.shared
+        let panel = OverlayPanel.makePanel()
+        defer { panel.orderOut(nil) }
+
+        var stopped = false
+        var cancelled = false
+        panel.onStop = { stopped = true }
+        panel.onCancel = { cancelled = true }
+
+        #expect(OverlayPanel.waveformBarCount == 7)
+
+        panel.update(
+            state: .listening(committedText: "", partialText: "", audioLevel: 0.05),
+            language: "en",
+            shortcutHint: "Release Right ⌥"
+        )
+        let initialFrame = panel.frame
+
+        panel.update(
+            state: .listening(
+                committedText: "A much longer sentence that used to widen the overlay capsule",
+                partialText: "and keep shifting its window frame while speaking",
+                audioLevel: 0.65
+            ),
+            language: "es",
+            shortcutHint: "Tap Right ⌥"
+        )
+
+        #expect(panel.frame == initialFrame)
+        panel.onStop?()
+        panel.onCancel?()
+        #expect(stopped == true)
+        #expect(cancelled == true)
     }
 
     @Test @MainActor

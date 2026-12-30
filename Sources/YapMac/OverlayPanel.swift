@@ -26,55 +26,82 @@ private final class NonActivatingHostingView<Content: View>: NSHostingView<Conte
 @MainActor
 private final class OverlayViewModel: ObservableObject {
     @Published var state: DictationState = .idle
-    @Published var language: String = AppSettings.defaultLanguage
-    @Published var shortcutHint: String = ""
     var onStop: (@MainActor () -> Void)?
     var onCancel: (@MainActor () -> Void)?
 }
 
-private struct WaveformView: View {
+private struct DetachedWaveformView: View {
     let audioLevel: Float
 
-    private static let multipliers: [CGFloat] = [0.45, 0.82, 1.0, 0.76, 0.5]
+    private static let multipliers: [CGFloat] = [0.42, 0.72, 0.96, 1.0, 0.90, 0.68, 0.44]
 
     var body: some View {
         let level = OverlayPanel.normalizedWaveformLevel(for: audioLevel)
-        HStack(spacing: 2.5) {
+        HStack(spacing: 4.5) {
             ForEach(Self.multipliers.indices, id: \.self) { index in
                 let barHeight = OverlayPanel.waveformBarHeight(
                     for: audioLevel,
                     multiplier: Self.multipliers[index]
                 )
                 Capsule()
-                    .fill(Color.white.opacity(0.65 + (0.35 * Double(level))))
-                    .frame(width: 2.5, height: barHeight)
+                    .fill(Color.white.opacity(0.48 + (0.48 * Double(level))))
+                    .frame(width: 3, height: barHeight)
             }
         }
         .frame(height: OverlayPanel.waveformMaxBarHeight)
-        .animation(.easeOut(duration: 0.12), value: audioLevel)
+        .animation(.easeOut(duration: 0.11), value: audioLevel)
     }
 }
 
-private struct PillActionButton: View {
+private struct FinalizingDotsView: View {
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+            let phase = context.date.timeIntervalSinceReferenceDate * 4.2
+            HStack(spacing: 7) {
+                ForEach(0..<3, id: \.self) { index in
+                    let wave = (sin(phase - Double(index) * 0.9) + 1.0) * 0.5
+                    Circle()
+                        .fill(Color.white.opacity(0.24 + (0.72 * wave)))
+                        .frame(width: 4.5, height: 4.5)
+                        .scaleEffect(0.85 + (0.25 * wave))
+                }
+            }
+        }
+    }
+}
+
+private struct DetachedDiscButton: View {
     let systemName: String
-    let tint: Color
     let helpText: String
     let action: () -> Void
+
+    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(tint)
-                .frame(width: 22, height: 22)
-                .background(Color.white.opacity(0.14), in: Circle())
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(hovering ? 1.0 : 0.74))
+                .frame(width: 32, height: 32)
+                .background {
+                    ZStack {
+                        VisualEffectBackground()
+                        Color(white: hovering ? 0.16 : 0.08).opacity(0.80)
+                    }
+                    .clipShape(Circle())
+                }
+                .overlay {
+                    Circle()
+                        .strokeBorder(Color.white.opacity(hovering ? 0.24 : 0.15), lineWidth: 1)
+                }
         }
         .buttonStyle(.plain)
+        .onHover { hovering = $0 }
         .help(helpText)
     }
 }
 
-private struct OverlayCapsuleView: View {
+private struct DetachedOverlayView: View {
     @ObservedObject var model: OverlayViewModel
 
     var body: some View {
@@ -83,152 +110,130 @@ private struct OverlayCapsuleView: View {
             case .idle:
                 EmptyView()
 
-            case .listening(let committedText, let partialText, let audioLevel):
-                pillContent {
-                    WaveformView(audioLevel: audioLevel)
-                    transcriptText(committed: committedText, partial: partialText)
-                    languageTag(model.language)
+            case .listening(_, _, let audioLevel):
+                HStack(spacing: 8) {
+                    if let onCancel = model.onCancel {
+                        DetachedDiscButton(
+                            systemName: "xmark",
+                            helpText: "Cancel dictation (Esc)",
+                            action: onCancel
+                        )
+                    }
+                    pebble {
+                        DetachedWaveformView(audioLevel: audioLevel)
+                    }
                     if let onStop = model.onStop {
-                        PillActionButton(
-                            systemName: "stop.fill",
-                            tint: Color(red: 0.35, green: 0.90, blue: 0.52),
-                            helpText: "Stop and insert text",
+                        DetachedDiscButton(
+                            systemName: "checkmark",
+                            helpText: "Finish and insert text",
                             action: onStop
                         )
                     }
-                    if let onCancel = model.onCancel {
-                        PillActionButton(
-                            systemName: "xmark",
-                            tint: Color(red: 1.0, green: 0.45, blue: 0.42),
-                            helpText: "Cancel dictation (Esc)",
-                            action: onCancel
-                        )
-                    }
                 }
+                .padding(.vertical, 2)
+                .padding(.horizontal, 2)
 
             case .finalizing:
-                pillContent {
-                    ProgressView()
-                        .controlSize(.small)
-                        .colorScheme(.dark)
-                    Text("Finalizing…")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white)
+                HStack(spacing: 8) {
                     if let onCancel = model.onCancel {
-                        PillActionButton(
+                        DetachedDiscButton(
                             systemName: "xmark",
-                            tint: Color(red: 1.0, green: 0.45, blue: 0.42),
                             helpText: "Cancel dictation (Esc)",
                             action: onCancel
                         )
                     }
+                    pebble {
+                        FinalizingDotsView()
+                    }
                 }
+                .padding(.vertical, 2)
+                .padding(.horizontal, 2)
 
             case .cancelled(let reason):
-                pillContent {
+                statusCapsule {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color(red: 1.0, green: 0.41, blue: 0.38))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.68))
                     Text(reason)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.75))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.84))
                         .lineLimit(1)
-                    if reason == "Cancelled" {
-                        languageTag("Esc")
-                    }
                 }
 
             case .error(let message):
-                pillContent {
+                statusCapsule {
                     Image(systemName: "exclamationmark.circle")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.86))
                     Text(message)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.92))
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
-        .frame(maxWidth: 540)
+        .frame(maxWidth: 460)
     }
 
     @ViewBuilder
-    private func pillContent<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        HStack(spacing: 9) {
+    private func pebble<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 0) {
             content()
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 10)
-        .padding(.vertical, 8)
-        .frame(minHeight: 40)
+        .padding(.horizontal, 15)
+        .frame(height: 34)
         .background {
             ZStack {
                 VisualEffectBackground()
-                Color(red: 0.08, green: 0.09, blue: 0.11).opacity(0.72)
+                Color(white: 0.08).opacity(0.80)
             }
             .clipShape(Capsule())
         }
         .overlay {
             Capsule()
-                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                .strokeBorder(Color.white.opacity(0.15), lineWidth: 1)
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .fixedSize()
     }
 
     @ViewBuilder
-    private func transcriptText(committed: String, partial: String) -> some View {
-        if committed.isEmpty && partial.isEmpty {
-            let prompt = model.shortcutHint.isEmpty
-                ? "Listening…"
-                : "Listening… · \(model.shortcutHint)"
-            Text(prompt)
-                .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.65))
-                .lineLimit(1)
-        } else {
-            let committedPart = Text(committed)
-                .foregroundColor(.white)
-            let separatorPart = Text(!committed.isEmpty && !partial.isEmpty ? " " : "")
-                .foregroundColor(.white)
-            let partialPart = Text(partial)
-                .foregroundColor(Color.white.opacity(0.58))
-            (committedPart + separatorPart + partialPart)
-                .font(.system(size: 13, weight: .regular))
-                .lineLimit(1)
-                .truncationMode(.head)
+    private func statusCapsule<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 8) {
+            content()
         }
-    }
-
-    private func languageTag(_ label: String) -> some View {
-        Text(label)
-            .font(.system(size: 11, weight: .medium, design: .monospaced))
-            .foregroundStyle(Color.white.opacity(0.75))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(minHeight: 34)
+        .background {
+            ZStack {
+                VisualEffectBackground()
+                Color(white: 0.08).opacity(0.82)
+            }
+            .clipShape(Capsule())
+        }
+        .overlay {
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.15), lineWidth: 1)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(2)
     }
 }
 
 private enum OverlayLayoutSignature: Equatable {
     case idle
-    case listening(committedText: String, partialText: String, language: String, shortcutHint: String)
+    case listening
     case finalizing
     case cancelled(reason: String)
     case error(message: String)
 
-    init(state: DictationState, language: String, shortcutHint: String) {
+    init(state: DictationState) {
         switch state {
         case .idle:
             self = .idle
-        case .listening(let committed, let partial, _):
-            self = .listening(
-                committedText: committed,
-                partialText: partial,
-                language: language,
-                shortcutHint: shortcutHint
-            )
+        case .listening:
+            self = .listening
         case .finalizing:
             self = .finalizing
         case .cancelled(let reason):
@@ -240,17 +245,18 @@ private enum OverlayLayoutSignature: Equatable {
 }
 
 public final class OverlayPanel: NSPanel {
+    public nonisolated static let waveformBarCount = 7
     public nonisolated static let waveformRestingBarHeight: CGFloat = 4
-    public nonisolated static let waveformMaxBarHeight: CGFloat = 16
+    public nonisolated static let waveformMaxBarHeight: CGFloat = 15
     private nonisolated static let waveformGain: Float = 6.0
 
     private static let bottomMargin: CGFloat = 24
-    private static let minWidth: CGFloat = 180
-    private static let maxWidth: CGFloat = 560
-    private static let minHeight: CGFloat = 40
+    private static let minWidth: CGFloat = 96
+    private static let maxWidth: CGFloat = 480
+    private static let minHeight: CGFloat = 38
 
     private let viewModel: OverlayViewModel
-    private let hostingView: NonActivatingHostingView<OverlayCapsuleView>
+    private let hostingView: NonActivatingHostingView<DetachedOverlayView>
     private var lastLayoutSignature: OverlayLayoutSignature = .idle
 
     public var onStop: (@MainActor () -> Void)? {
@@ -274,7 +280,7 @@ public final class OverlayPanel: NSPanel {
     ) {
         let model = OverlayViewModel()
         self.viewModel = model
-        self.hostingView = NonActivatingHostingView(rootView: OverlayCapsuleView(model: model))
+        self.hostingView = NonActivatingHostingView(rootView: DetachedOverlayView(model: model))
         super.init(
             contentRect: contentRect,
             styleMask: style,
@@ -300,7 +306,7 @@ public final class OverlayPanel: NSPanel {
 
     public static func makePanel() -> OverlayPanel {
         let panel = OverlayPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 220, height: minHeight),
+            contentRect: NSRect(x: 0, y: 0, width: 164, height: minHeight),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -325,15 +331,10 @@ public final class OverlayPanel: NSPanel {
     }
 
     public func update(state: DictationState, language: String, shortcutHint: String = "") {
+        _ = (language, shortcutHint)
         viewModel.state = state
-        viewModel.language = language
-        viewModel.shortcutHint = shortcutHint
 
-        let signature = OverlayLayoutSignature(
-            state: state,
-            language: language,
-            shortcutHint: shortcutHint
-        )
+        let signature = OverlayLayoutSignature(state: state)
 
         if state == .idle {
             lastLayoutSignature = .idle
