@@ -99,6 +99,7 @@ public final class AppSettings: ObservableObject {
         static let language = "yap.language"
         static let httpApiEnabled = "yap.httpApiEnabled"
         static let httpPort = "yap.httpPort"
+        static let hasCompletedOnboarding = "yap.hasCompletedOnboarding"
     }
 
     private let defaults: UserDefaults
@@ -151,6 +152,10 @@ public final class AppSettings: ObservableObject {
         }
     }
 
+    @Published public var hasCompletedOnboarding: Bool {
+        didSet { defaults.set(hasCompletedOnboarding, forKey: Keys.hasCompletedOnboarding) }
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let loadedPreset = defaults.string(forKey: Keys.hotkey)
@@ -172,6 +177,8 @@ public final class AppSettings: ObservableObject {
             ?? Self.defaultHTTPApiEnabled
         self.httpPort = (defaults.object(forKey: Keys.httpPort) as? Int)
             .map(Self.validatedPort) ?? Self.defaultHTTPPort
+        self.hasCompletedOnboarding = defaults.object(forKey: Keys.hasCompletedOnboarding) as? Bool
+            ?? false
     }
 
     public var shortcutSummary: String {
