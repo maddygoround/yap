@@ -96,4 +96,15 @@ struct OnboardingFlowTests {
             accessibilityGranted: true
         ) == false)
     }
+
+    @Test
+    func settingsHidesInputMonitoringUnlessFallbackIsNeededOrActive() {
+        let ready = PermissionStatus(microphoneGranted: true, accessibilityGranted: true, inputMonitoringGranted: false)
+        let missingAX = PermissionStatus(microphoneGranted: true, accessibilityGranted: false, inputMonitoringGranted: false)
+
+        #expect(OnboardingFlow.shouldShowInputMonitoringInSettings(permissions: ready, hotkeyMonitorMode: .activeTap) == false)
+        #expect(OnboardingFlow.shouldShowInputMonitoringInSettings(permissions: missingAX, hotkeyMonitorMode: .inactive) == false)
+        #expect(OnboardingFlow.shouldShowInputMonitoringInSettings(permissions: ready, hotkeyMonitorMode: .inactive) == true)
+        #expect(OnboardingFlow.shouldShowInputMonitoringInSettings(permissions: ready, hotkeyMonitorMode: .listenOnlyTap) == true)
+    }
 }

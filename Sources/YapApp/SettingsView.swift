@@ -192,13 +192,18 @@ struct SettingsView: View {
                 onAllow: appDelegate.requestAccessibilityPermission
             )
 
-            hairlineHorizontal
+            if OnboardingFlow.shouldShowInputMonitoringInSettings(
+                permissions: appDelegate.permissionStatus,
+                hotkeyMonitorMode: appDelegate.hotkeyMonitorMode
+            ) {
+                hairlineHorizontal
 
-            permissionRow(
-                title: "Input Monitoring",
-                granted: appDelegate.permissionStatus.inputMonitoringGranted,
-                onAllow: appDelegate.requestInputMonitoringPermission
-            )
+                permissionRow(
+                    title: "Input Monitoring",
+                    granted: appDelegate.permissionStatus.inputMonitoringGranted,
+                    onAllow: appDelegate.requestInputMonitoringPermission
+                )
+            }
 
             hairlineHorizontal
 

@@ -25,6 +25,17 @@ public enum OnboardingFlow {
             && !hotkeyMonitorActive
     }
 
+    public static func shouldShowInputMonitoringInSettings(
+        permissions: PermissionStatus,
+        hotkeyMonitorMode: HotkeyMonitorMode
+    ) -> Bool {
+        hotkeyMonitorMode == .listenOnlyTap
+            || needsInputMonitoringFallback(
+                permissions: permissions,
+                hotkeyMonitorActive: hotkeyMonitorMode.isActive
+            )
+    }
+
     public static func initialStep(
         permissions: PermissionStatus,
         hotkeyMonitorActive: Bool
