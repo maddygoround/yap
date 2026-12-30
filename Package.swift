@@ -9,6 +9,9 @@ let vendorLibPath = "\(packageRoot)/Vendor/TinyASR/lib"
 let package = Package(
     name: "yap",
     platforms: [.macOS(.v15)],
+    products: [
+        .executable(name: "yap", targets: ["YapCLI"]),
+    ],
     targets: [
         .target(
             name: "CTinyASR",
@@ -28,6 +31,14 @@ let package = Package(
         .testTarget(
             name: "YapEngineTests",
             dependencies: ["YapEngine"]
+        ),
+        .executableTarget(
+            name: "YapCLI",
+            dependencies: ["YapEngine"]
+        ),
+        .testTarget(
+            name: "YapCLITests",
+            dependencies: ["YapEngine", "YapCLI"]
         ),
     ]
 )
