@@ -6,6 +6,10 @@
 
 Yap is a small, private speech-to-text app for Mac. Press a shortcut, talk, and your words appear in whatever text field you are in. Everything happens on your own Mac without sending audio or data to the cloud.
 
+<p align="left">
+  <img alt="Yap dictating a commit message in macOS Terminal using the floating monochrome Whisper Ribbon" src="Resources/yap-demo.gif" width="760">
+</p>
+
 ## Why Yap?
 
 Most dictation tools ask for an account, a monthly subscription, or permission to send your voice to a remote server. Yap is built around a simpler promise:
