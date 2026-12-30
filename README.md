@@ -1,9 +1,5 @@
 <p align="left">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="Resources/yap-logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="Resources/yap-logo-light.svg">
-    <img alt="yap." src="Resources/yap-logo-light.svg" height="44">
-  </picture>
+  <img alt="yap." src="Resources/yap-logo.svg" width="64" height="64">
 </p>
 
 Yap is a local dictation app for macOS.
